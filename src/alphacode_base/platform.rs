@@ -24,6 +24,127 @@ pub fn helper_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Com
     command
 }
 
+/// Outcome of [`command_output_capped`]: the child's exit status (`None`
+/// when the deadline killed it), the capped prefix of each stream, and
+/// whether the deadline fired.
+pub struct CappedCommandOutput {
+    pub status: Option<std::process::ExitStatus>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+}
+
+/// Run `command` to completion with a hard deadline and a per-stream byte
+/// cap, replacing unbounded `Command::output()` on helper paths.
+///
+/// `output()` has two failure modes that stall or balloon long-lived
+/// callers: a hung helper (git behind a dead fsmonitor/NFS mount, `gh`
+/// waiting on a keyring prompt, a clipboard owner that never answers)
+/// blocks the calling thread forever, and a chatty one (`git status` in a
+/// huge tree, `yes`) is buffered whole before the caller truncates it.
+/// Here both pipes are drained concurrently (so a full pipe cannot
+/// deadlock the child), only the first `cap` bytes of each stream are
+/// kept while draining continues to EOF, and at `timeout` the child is
+/// killed and reaped. Readers publish into shared buffers, so a
+/// grandchild that inherited a pipe cannot keep this call (or its
+/// caller) alive past the deadline and the partial capture is preserved;
+/// such a reader thread is detached and exits when the pipe closes.
+///
+/// Stdin is forced to null: every current caller is a captured-output
+/// helper, and inheriting the terminal would let a helper steal keystrokes
+/// or block on a prompt nobody can see.
+pub fn command_output_capped(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+    cap: usize,
+) -> std::io::Result<CappedCommandOutput> {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn()?;
+
+    // Readers publish into a shared buffer as they go, so the partial
+    // capture survives even when a grandchild keeps the pipe open past
+    // the child's death (a channel sent only at EOF would lose it).
+    type ReaderBuf = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+    type ReaderDone = std::sync::Arc<std::sync::atomic::AtomicBool>;
+    fn spawn_reader(
+        mut pipe: impl std::io::Read + Send + 'static,
+        cap: usize,
+    ) -> (ReaderBuf, ReaderDone) {
+        let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink = std::sync::Arc::clone(&kept);
+        let done_flag = std::sync::Arc::clone(&done);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        let mut kept = sink.lock().unwrap_or_else(|e| e.into_inner());
+                        let keep = read.min(cap.saturating_sub(kept.len()));
+                        kept.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+            }
+            done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        (kept, done)
+    }
+
+    let stdout_buf = child.stdout.take().map(|pipe| spawn_reader(pipe, cap));
+    let stderr_buf = child.stderr.take().map(|pipe| spawn_reader(pipe, cap));
+
+    let deadline = std::time::Instant::now() + timeout;
+    let (status, timed_out) = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break (Some(status), false),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break (None, true);
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+    };
+
+    // Wait briefly for the readers to reach EOF and publish the final
+    // chunk, then snapshot whatever they have. Normally EOF is immediate
+    // once the child is dead; a pipe-inheriting grandchild keeps its
+    // reader thread alive past the grace period, but it cannot keep
+    // this call alive, and the partial capture is kept.
+    let collect_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < collect_deadline
+        && [&stdout_buf, &stderr_buf].iter().any(|reader| {
+            reader
+                .as_ref()
+                .is_some_and(|(_, done)| !done.load(std::sync::atomic::Ordering::Relaxed))
+        })
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let collect = |reader: Option<(ReaderBuf, ReaderDone)>| {
+        reader
+            .map(|(buf, _)| buf.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .unwrap_or_default()
+    };
+    Ok(CappedCommandOutput {
+        status,
+        stdout: collect(stdout_buf),
+        stderr: collect(stderr_buf),
+        timed_out,
+    })
+}
+
 /// Resolve Git for Windows' real Bash executable without ever selecting the
 /// WindowsApps/System32 WSL compatibility shim. The latter prints an encoded
 /// "no distributions installed" message (or opens setup) on machines without
@@ -363,6 +484,31 @@ pub fn is_process_running(pid: u32) -> bool {
     }
 }
 
+/// Check whether any process remains in a detached process group led by `pid`.
+/// This is distinct from checking the leader: shells often exit on TERM while
+/// a child in their session ignores it, and that child still needs KILL.
+pub fn is_detached_process_group_running(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        if pid > i32::MAX as u32 {
+            return false;
+        }
+        let result = unsafe { libc::kill(-(pid as i32), 0) };
+        if result == 0 {
+            return true;
+        }
+        let error = std::io::Error::last_os_error();
+        !matches!(error.raw_os_error(), Some(code) if code == libc::ESRCH)
+    }
+    #[cfg(windows)]
+    {
+        is_process_running(pid)
+    }
+}
+
 /// Parent process id, used by detached helpers to notice that whoever spawned
 /// them has gone away.
 ///
@@ -426,10 +572,10 @@ pub fn spawner_is_gone(spawner_pid: Option<u32>) -> bool {
     }
 }
 
-/// Send a signal to an entire detached process group/session led by `pid`.
+/// Send a signal to an isolated process group/session led by `pid`.
 ///
-/// On Unix, detached tasks are spawned with `setsid()`, so the leader PID is
-/// also the process-group/session ID. Signaling `-pid` reaches the full tree.
+/// On Unix, callers spawn the leader with `setsid()` or `setpgid(0, 0)`, so
+/// its PID is also the process-group ID. Signaling `-pid` reaches its group.
 pub fn signal_detached_process_group(pid: u32, signal: i32) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -668,27 +814,50 @@ pub fn replace_process_wait(cmd: &mut std::process::Command) -> std::io::Error {
     }
 }
 
-/// Whether the process `pid` is an AlphaCode image.
+/// What can be proven about the image behind `pid`.
 ///
-/// Liveness alone is not enough before force-killing a pid that came out of
-/// the session registry: Windows recycles process ids, and a recycled id
-/// belongs to whatever the system started next — an innocent program, or in
-/// the original report a *protected* one, which turned the kill into an
-/// "Access is denied" error and terminated unrelated work.
-pub fn process_looks_like_alphacode(pid: u32) -> bool {
+/// Liveness alone is not enough for a pid that came out of the session
+/// registry: every OS recycles process ids, and a recycled id belongs to
+/// whatever the system started next — an innocent program (a package
+/// manager was reported as a leftover alphacode session), or in the
+/// original force-kill report a *protected* one, which turned the kill
+/// into an "Access is denied" error and terminated unrelated work.
+/// Callers that report or kill must distinguish a proven mismatch from
+/// "this platform cannot tell": the first is stale state to prune, the
+/// second must never be reported as a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlphacodeIdentity {
+    /// The process image is alphacode (or an `alphacode-*` build/test image).
+    Verified,
+    /// The process image is provably something else (or the pid is invalid
+    /// or already gone on a platform where the image query is authoritative).
+    NotAlphacode,
+    /// The platform exposes no image name we can read (e.g. Unix without
+    /// `/proc`), so identity can be neither proven nor refuted.
+    Unverifiable,
+}
+
+/// Classify the process `pid` by its image name; see [`AlphacodeIdentity`].
+pub fn alphacode_process_identity(pid: u32) -> AlphacodeIdentity {
     if pid == 0 {
-        return false;
+        return AlphacodeIdentity::NotAlphacode;
     }
     #[cfg(unix)]
     {
         if pid > i32::MAX as u32 {
-            return false;
+            return AlphacodeIdentity::NotAlphacode;
         }
         // Linux exposes the image name here; where it cannot be read
-        // (macOS, exotic /proc) fall back to trusting the caller.
+        // (macOS, exotic /proc) identity is unverifiable, not mismatched.
         match std::fs::read_to_string(format!("/proc/{pid}/comm")) {
-            Ok(comm) => comm.trim().to_ascii_lowercase().starts_with("alphacode"),
-            Err(_) => true,
+            Ok(comm) => {
+                if comm.trim().to_ascii_lowercase().starts_with("alphacode") {
+                    AlphacodeIdentity::Verified
+                } else {
+                    AlphacodeIdentity::NotAlphacode
+                }
+            }
+            Err(_) => AlphacodeIdentity::Unverifiable,
         }
     }
     #[cfg(windows)]
@@ -699,20 +868,33 @@ pub fn process_looks_like_alphacode(pid: u32) -> bool {
         };
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() {
-            return false;
+            return AlphacodeIdentity::NotAlphacode;
         }
         let mut buffer = [0u16; 1024];
         let mut size = buffer.len() as u32;
         let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size) };
         unsafe { CloseHandle(handle) };
         if ok == 0 || size == 0 {
-            return false;
+            return AlphacodeIdentity::NotAlphacode;
         }
         let path = String::from_utf16_lossy(&buffer[..size as usize]);
         let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
         let lower = name.to_ascii_lowercase();
-        lower == "alphacode" || lower == "alphacode.exe" || lower.starts_with("alphacode-")
+        if lower == "alphacode" || lower == "alphacode.exe" || lower.starts_with("alphacode-") {
+            AlphacodeIdentity::Verified
+        } else {
+            AlphacodeIdentity::NotAlphacode
+        }
     }
+}
+
+/// Whether the process `pid` is an AlphaCode image.
+///
+/// Boolean view of [`alphacode_process_identity`] for existing callers
+/// (force-kill guard): only a proven mismatch returns `false`; where the
+/// platform cannot tell, the caller is trusted as before.
+pub fn process_looks_like_alphacode(pid: u32) -> bool {
+    alphacode_process_identity(pid) != AlphacodeIdentity::NotAlphacode
 }
 
 /// Spawn a detached process that survives the parent's exit.
@@ -807,6 +989,37 @@ mod process_id_tests {
         }
     }
 
+    /// PID-reuse guard: a live non-alphacode process must classify as a
+    /// proven mismatch, never as a session; our own image must not.
+    #[test]
+    fn identity_distinguishes_mismatch_from_unverifiable() {
+        use super::{AlphacodeIdentity, alphacode_process_identity};
+        assert_eq!(
+            alphacode_process_identity(0),
+            AlphacodeIdentity::NotAlphacode
+        );
+        assert_ne!(
+            alphacode_process_identity(std::process::id()),
+            AlphacodeIdentity::NotAlphacode,
+            "the test image is an alphacode-* binary or unverifiable"
+        );
+        #[cfg(unix)]
+        {
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn sleep");
+            let identity = alphacode_process_identity(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            // Linux reads /proc/<pid>/comm ("sleep"); Unix without /proc
+            // can only report Unverifiable. Neither may claim Verified.
+            assert_ne!(identity, AlphacodeIdentity::Verified);
+            #[cfg(target_os = "linux")]
+            assert_eq!(identity, AlphacodeIdentity::NotAlphacode);
+        }
+    }
+
     #[test]
     fn invalid_process_ids_are_not_treated_as_live_processes() {
         assert!(!is_process_running(0));
@@ -822,6 +1035,68 @@ mod process_id_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod capped_command_tests {
+    use super::command_output_capped;
+    use std::time::{Duration, Instant};
+
+    fn sh(script: &str) -> std::process::Command {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn hung_helper_is_killed_at_the_deadline_with_partial_output() {
+        let started = Instant::now();
+        let out = command_output_capped(
+            &mut sh("printf ready; sleep 30"),
+            Duration::from_millis(300),
+            1024,
+        )
+        .expect("spawn sh");
+        assert!(out.timed_out);
+        assert!(out.status.is_none());
+        assert_eq!(out.stdout, b"ready");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "deadline path took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn chatty_helper_is_capped_but_drained_to_completion() {
+        // Far more than the pipe buffer on both streams: keeping only the
+        // cap must not deadlock the child on a full pipe.
+        let out = command_output_capped(
+            &mut sh("head -c 200000 /dev/zero | tr '\\0' x; \
+                      head -c 200000 /dev/zero | tr '\\0' y >&2"),
+            Duration::from_secs(30),
+            4096,
+        )
+        .expect("spawn sh");
+        assert!(!out.timed_out);
+        assert!(out.status.is_some_and(|status| status.success()));
+        assert_eq!(out.stdout.len(), 4096);
+        assert_eq!(out.stderr.len(), 4096);
+    }
+
+    #[test]
+    fn fast_helper_reports_status_and_streams() {
+        let out = command_output_capped(
+            &mut sh("printf out; printf err >&2; exit 3"),
+            Duration::from_secs(30),
+            1024,
+        )
+        .expect("spawn sh");
+        assert!(!out.timed_out);
+        assert_eq!(out.status.and_then(|status| status.code()), Some(3));
+        assert_eq!(out.stdout, b"out");
+        assert_eq!(out.stderr, b"err");
     }
 }
 

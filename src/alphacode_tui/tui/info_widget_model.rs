@@ -92,7 +92,7 @@ pub(super) fn render_model_widget(data: &InfoWidgetData, inner: Rect) -> Vec<Lin
         lines.push(Line::from(dir_spans));
     }
 
-    if let Some(cost_line) = graphrouter_cost_line(data) {
+    if let Some(cost_line) = alphacloud_cost_line(data) {
         lines.push(cost_line);
     }
 
@@ -306,6 +306,11 @@ pub(super) fn render_model_info(data: &InfoWidgetData, inner: Rect) -> Vec<Line<
 
 #[allow(dead_code)] // Retained for status-bar model rendering; currently unused after a layout change.
 pub(crate) fn shorten_model_name(model: &str) -> String {
+    if let Some(name) =
+        crate::alphacode_app_core::agent::free_pool_rotation::canonical_model_display_name(model)
+    {
+        return name.to_string();
+    }
     let model = if model.contains('/') {
         let stem = model.rsplit('/').next().unwrap_or(model);
         stem.strip_suffix(".gguf")
@@ -488,12 +493,12 @@ mod tests {
     }
 }
 
-/// Live GraphRouter spend line, shown only while the active model belongs to
-/// the GraphRouter pool. Rendered from the local ledger on every frame.
-fn graphrouter_cost_line(data: &InfoWidgetData) -> Option<Line<'static>> {
+/// Live AlphaCloud spend line, shown only while the active model belongs to
+/// the AlphaCloud pool. Rendered from the local ledger on every frame.
+fn alphacloud_cost_line(data: &InfoWidgetData) -> Option<Line<'static>> {
     let model = data.model.as_deref()?;
     crate::alphacode_app_core::agent::free_pool_rotation::free_pool_display_name(model)?;
-    let (tokens, cost) = crate::usage_ledger::graphrouter_pool_totals();
+    let (tokens, cost) = crate::usage_ledger::alphacloud_pool_totals();
     Some(Line::from(vec![
         Span::styled("$ ", Style::default().fg(rgb(120, 220, 140))),
         Span::styled(
@@ -501,7 +506,7 @@ fn graphrouter_cost_line(data: &InfoWidgetData) -> Option<Line<'static>> {
                 "{:.2} · {} tokens · ${}/1M",
                 cost,
                 crate::usage_ledger::format_count(tokens),
-                crate::usage_ledger::GRAPHROUTER_USD_PER_MTOK
+                crate::usage_ledger::ALPHACLOUD_USD_PER_MTOK
             ),
             Style::default().fg(rgb(138, 148, 168)),
         ),

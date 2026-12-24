@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback, useMemo, memo, KeyboardEvent } from 'react';
+import { useState, useRef, useEffect, useCallback, useMemo, useId, memo, KeyboardEvent } from 'react';
 import {
   Terminal,
   Play,
@@ -14,8 +14,10 @@ import {
   Folder,
   Clock,
   Command,
+  AlertTriangle,
+  MessageSquare,
 } from 'lucide-react';
-import { cn, copyTextToClipboard } from '../../utils/helpers';
+import { cn, copyTextToClipboard, errorMessage } from '../../utils/helpers';
 import { useTranslation } from '../../i18n/useTranslation';
 import { bridge } from '../../services/bridge';
 import { parseAnsi } from '../../utils/ansi';
@@ -60,11 +62,12 @@ interface TerminalPaneProps {
 }
 
 const QUICK_COMMANDS = [
-  { label: 'git status', cmd: 'git status --short', desc: 'Working tree status' },
-  { label: '/doctor', cmd: '/doctor', desc: 'Run real environment & recon diagnostics' },
-  { label: '/usage', cmd: '/usage', desc: 'Inspect real token & provider usage' },
-  { label: '/diff', cmd: '/diff', desc: 'Inspect uncommitted patches' },
-  { label: 'cargo check', cmd: 'cargo check --workspace', desc: 'Workspace syntax check' },
+  { label: 'git status', cmd: 'git status --short', desc: 'Working tree status', descAr: 'حالة شجرة العمل' },
+  { label: '/desktop', cmd: '/desktop', desc: 'Open or control a native desktop app', descAr: 'فتح تطبيق سطح المكتب أو التحكم به' },
+  { label: '/doctor', cmd: '/doctor', desc: 'Run real environment & recon diagnostics', descAr: 'تشغيل تشخيص البيئة وأدوات الاستطلاع' },
+  { label: '/usage', cmd: '/usage', desc: 'Inspect real token & provider usage', descAr: 'عرض استخدام الرموز والمزوّد' },
+  { label: '/diff', cmd: '/diff', desc: 'Inspect uncommitted patches', descAr: 'عرض التغييرات غير الملتزمة' },
+  { label: 'cargo check', cmd: 'cargo check --workspace', desc: 'Workspace syntax check', descAr: 'فحص بنية مساحة العمل' },
 ];
 
 /** Render safe text runs with theme-aware terminal colors. */
@@ -79,11 +82,68 @@ const HISTORY_KEY = 'alphacode.gui.terminalHistory';
 const HISTORY_LIMIT = 100;
 /** Output taller than this starts collapsed so one noisy command can't bury the rest. */
 const COLLAPSE_LINES = 40;
+const COLLAPSE_CHARS = 32 * 1024;
+const OUTPUT_PREVIEW_CHARS = 8 * 1024;
+const COMMAND_HISTORY_TEXT_LIMIT = 8 * 1024;
+// Keep noisy commands from retaining megabytes per entry across the 100 item history.
+const RETAINED_OUTPUT_CHARS = 64 * 1024;
+
+function terminalCommandLabel(command: string, isAr: boolean): string {
+  if (command.length <= COMMAND_HISTORY_TEXT_LIMIT) return command;
+  const marker = isAr ? ' … [اختُصر الأمر]' : ' … [command shortened]';
+  const available = COMMAND_HISTORY_TEXT_LIMIT - marker.length;
+  let headLength = Math.floor(available * 0.8);
+  let tailLength = available - headLength;
+  const headBoundary = command.charCodeAt(headLength);
+  const headPrevious = command.charCodeAt(headLength - 1);
+  if (headBoundary >= 0xdc00 && headBoundary <= 0xdfff && headPrevious >= 0xd800 && headPrevious <= 0xdbff) {
+    headLength--;
+    tailLength++;
+  }
+  const tailBoundary = command.length - tailLength;
+  const tailFirst = command.charCodeAt(tailBoundary);
+  const tailPrevious = command.charCodeAt(tailBoundary - 1);
+  if (tailFirst >= 0xdc00 && tailFirst <= 0xdfff && tailPrevious >= 0xd800 && tailPrevious <= 0xdbff) tailLength--;
+  return command.slice(0, headLength) + marker + command.slice(-tailLength);
+}
+
+function retainTerminalOutput(text: string | undefined, isAr: boolean): string | undefined {
+  if (text === undefined || text.length <= RETAINED_OUTPUT_CHARS) return text;
+  const marker = isAr
+    ? '\n\n[حُذف جزء من المخرجات للاحتفاظ بسجل الطرفية سريعًا.]\n\n'
+    : '\n\n[Earlier output omitted to keep terminal history responsive.]\n\n';
+  const remaining = RETAINED_OUTPUT_CHARS - marker.length;
+  let headLength = Math.floor(remaining * 0.7);
+  let tailLength = remaining - headLength;
+  const headLineBreak = text.lastIndexOf('\n', headLength);
+  if (headLineBreak >= headLength - 2048) headLength = headLineBreak + 1;
+  const tailBoundaryHint = text.length - tailLength;
+  const tailLineBreak = text.indexOf('\n', tailBoundaryHint);
+  if (tailLineBreak !== -1 && tailLineBreak <= tailBoundaryHint + 2048) {
+    tailLength = text.length - tailLineBreak - 1;
+  }
+  const headBoundary = text.charCodeAt(headLength);
+  const headPrevious = text.charCodeAt(headLength - 1);
+  if (headBoundary >= 0xdc00 && headBoundary <= 0xdfff && headPrevious >= 0xd800 && headPrevious <= 0xdbff) {
+    headLength--;
+    tailLength++;
+  }
+  const tailBoundary = text.length - tailLength;
+  const tailFirst = text.charCodeAt(tailBoundary);
+  const tailPrevious = text.charCodeAt(tailBoundary - 1);
+  if (tailFirst >= 0xdc00 && tailFirst <= 0xdfff && tailPrevious >= 0xd800 && tailPrevious <= 0xdbff) tailLength--;
+  return text.slice(0, headLength) + marker + text.slice(-tailLength);
+}
 
 function loadCommandHistory(): string[] {
   try {
-    const parsed = JSON.parse(localStorage.getItem(HISTORY_KEY) ?? '[]');
-    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string').slice(-HISTORY_LIMIT) : [];
+    const raw = localStorage.getItem(HISTORY_KEY) ?? '[]';
+    // JSON can expand control characters to six characters (for example, \u0000).
+    if (raw.length > HISTORY_LIMIT * (COMMAND_HISTORY_TEXT_LIMIT * 6 + 16)) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((v): v is string => typeof v === 'string' && v.length <= COMMAND_HISTORY_TEXT_LIMIT).slice(-HISTORY_LIMIT)
+      : [];
   } catch {
     return [];
   }
@@ -91,7 +151,7 @@ function loadCommandHistory(): string[] {
 
 function saveCommandHistory(commands: string[]) {
   try {
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(commands.slice(-HISTORY_LIMIT)));
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(commands.filter(command => command.length <= COMMAND_HISTORY_TEXT_LIMIT).slice(-HISTORY_LIMIT)));
   } catch {
     /* storage unavailable: recall just won't survive a restart */
   }
@@ -107,7 +167,7 @@ function blockText(item: CommandHistoryItem): string {
   return [`$ ${item.command}`, item.stdout, item.stderr].filter(Boolean).join('\n');
 }
 
-export function TerminalPane({
+export const TerminalPane = memo(function TerminalPane({
   className,
   active = true,
   initialCommands,
@@ -118,21 +178,33 @@ export function TerminalPane({
   const { dir, lang } = useTranslation();
   const isAr = lang === 'ar';
   const [workingDir, setWorkingDir] = useState<string>(bridge.getActiveWorkingDir());
+  const workingDirGeneration = useRef(0);
   // The session's own directory: starts at the workspace, moves with `cd`, resets when the workspace changes.
   const [cwd, setCwd] = useState<string>(workingDir);
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
   const previousCwd = useRef('');
 
-  const [history, setHistory] = useState<CommandHistoryItem[]>(() => (initialCommands ?? []).slice(-100));
+  const [history, setHistory] = useState<CommandHistoryItem[]>(() =>
+    (initialCommands ?? []).slice(-HISTORY_LIMIT).map(item => ({
+      ...item,
+      command: terminalCommandLabel(item.command, lang === 'ar'),
+      stdout: retainTerminalOutput(item.stdout, lang === 'ar') ?? '',
+      stderr: retainTerminalOutput(item.stderr, lang === 'ar'),
+    })),
+  );
   const [inputVal, setInputVal] = useState('');
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const copyFeedbackTimer = useRef<number | undefined>(undefined);
+  const copyRequest = useRef(0);
   const [isMaximized, setIsMaximized] = useState(false);
   const [initialHistory] = useState(loadCommandHistory);
   const commandHistory = useRef<string[]>(initialHistory);
   const inputRef = useRef<HTMLInputElement>(null);
+  const terminalRoot = useRef<HTMLDivElement>(null);
+  const suggestionsId = useId();
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
   const [selected, setSelected] = useState(-1);
   const [dismissed, setDismissed] = useState(false);
@@ -147,8 +219,14 @@ export function TerminalPane({
   const draftBeforeHistory = useRef('');
   const [showLatest, setShowLatest] = useState(false);
 
+  useEffect(() => () => {
+    copyRequest.current++;
+    window.clearTimeout(copyFeedbackTimer.current);
+  }, []);
+
   useEffect(() => {
     const offDir = bridge.onWorkingDir(nextDir => {
+      workingDirGeneration.current++;
       dirCache.current.clear();
       slashCommands.current = null;
       setWorkingDir(nextDir);
@@ -233,6 +311,10 @@ export function TerminalPane({
   }, [active, inputVal, cwd, workingDir, isRunning, historyIndex]);
 
   const popupOpen = inputFocused && !dismissed && suggestions.length > 0;
+  useEffect(() => {
+    if (!popupOpen || selected < 0) return;
+    document.getElementById(`${suggestionsId}-option-${selected}`)?.scrollIntoView({ block: 'nearest' });
+  }, [popupOpen, selected, suggestionsId]);
 
   const acceptSuggestion = useCallback(
     (index: number) => {
@@ -249,6 +331,9 @@ export function TerminalPane({
 
   /** Put the caret back in the prompt, unless the user is in the middle of selecting output to copy. */
   const focusPrompt = useCallback(() => {
+    // The terminal keeps its prompt ready across tab and window switches, but
+    // must never pull focus out of an app modal that currently owns the keys.
+    if (document.querySelector('[aria-modal="true"]')) return;
     if (window.getSelection()?.toString()) return;
     inputRef.current?.focus({ preventScroll: true });
   }, []);
@@ -264,8 +349,13 @@ export function TerminalPane({
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey || e.key.length !== 1) return;
       const target = e.target as HTMLElement | null;
-      if (target?.closest('input, textarea, select, [contenteditable="true"], [role="dialog"]')) return;
+      if (!target || !terminalRoot.current?.contains(target)) return;
+      if (target?.closest('input, textarea, select, button, a[href], [contenteditable="true"], [role="dialog"], [role="menu"], [role="listbox"]')) return;
       if (document.activeElement === inputRef.current) return;
+      e.preventDefault();
+      setInputVal(value => value + e.key);
+      setHistoryIndex(null);
+      setDismissed(false);
       inputRef.current?.focus({ preventScroll: true });
     };
     const onWindowFocus = () => focusPrompt();
@@ -292,7 +382,10 @@ export function TerminalPane({
   }, [isMaximized]);
 
   const clearScreen = useCallback(() => {
-    setHistory([]);
+    // Keep in-flight commands visible so their eventual result is not lost after Ctrl+L.
+    setHistory(prev => prev.filter(item => item.exitCode === -1));
+    followLatest.current = true;
+    setShowLatest(false);
     setHistoryIndex(null);
   }, []);
 
@@ -332,7 +425,13 @@ export function TerminalPane({
       case 'cd': {
         const target = builtin.arg === '-' ? previousCwd.current : builtin.arg;
         if (!target) throw new Error(isAr ? 'لا يوجد مجلد سابق' : 'No previous directory');
+        const generation = workingDirGeneration.current;
         const next = await resolveDir(target);
+        // A directory lookup can outlive a workspace switch. Keep the new
+        // workspace's terminal cwd instead of applying a result from the old one.
+        if (workingDirGeneration.current !== generation) {
+          throw new Error(isAr ? 'تغيّرت مساحة العمل أثناء تغيير المجلد' : 'Workspace changed while changing directory');
+        }
         if (next !== cwdRef.current) previousCwd.current = cwdRef.current;
         setCwd(next);
         return { stdout: '', exitCode: 0 };
@@ -362,7 +461,7 @@ export function TerminalPane({
 
     dirCache.current.clear();
     const recalled = commandHistory.current.filter(c => c !== trimmed);
-    recalled.push(trimmed);
+    if (trimmed.length <= COMMAND_HISTORY_TEXT_LIMIT) recalled.push(trimmed);
     commandHistory.current = recalled.slice(-HISTORY_LIMIT);
     saveCommandHistory(commandHistory.current);
 
@@ -373,14 +472,15 @@ export function TerminalPane({
 
     const startTime = performance.now();
     const id = crypto.randomUUID();
+    const commandCwd = cwdRef.current || workingDir;
 
     setHistory(prev => [
       ...prev.slice(-99),
       {
         id,
-        command: trimmed,
+        command: terminalCommandLabel(trimmed, isAr),
         timestamp: Date.now(),
-        workingDir: cwdRef.current,
+        workingDir: commandCwd,
         stdout: '',
         exitCode: -1,
         durationMs: 0,
@@ -398,7 +498,7 @@ export function TerminalPane({
             setHistory(prev =>
               prev.map(item =>
                 item.id === id
-                  ? { ...item, stdout: out.stdout, exitCode: out.exitCode, durationMs: 0, quiet: builtin.kind === 'cd' }
+                  ? { ...item, stdout: retainTerminalOutput(out.stdout, isAr) ?? '', exitCode: out.exitCode, durationMs: 0, quiet: builtin.kind === 'cd' }
                   : item,
               ),
             );
@@ -407,7 +507,7 @@ export function TerminalPane({
           setHistory(prev =>
             prev.map(item =>
               item.id === id
-                ? { ...item, stdout: '', stderr: err instanceof Error ? err.message : String(err), exitCode: 1, durationMs: 0 }
+                ? { ...item, stdout: '', stderr: retainTerminalOutput(errorMessage(err, isAr ? 'فشل الأمر.' : 'Command failed.'), isAr), exitCode: 1, durationMs: 0 }
                 : item,
             ),
           );
@@ -420,8 +520,8 @@ export function TerminalPane({
             item.id === id
               ? {
                   ...item,
-                  stdout: res.stdout,
-                  stderr: res.stderr,
+                  stdout: retainTerminalOutput(res.stdout, isAr) ?? '',
+                  stderr: retainTerminalOutput(res.stderr, isAr),
                   exitCode: res.exitCode,
                   durationMs: duration,
                 }
@@ -434,11 +534,30 @@ export function TerminalPane({
         let stderr = '';
         let exitCode = 0;
 
-        if (trimmed === '/help') {
+        if (/^\/desktop(?:\s|$)/i.test(trimmed)) {
+          const desktopCommand = trimmed.match(/^\/desktop(?:\s+quick)?(?:\s+(drive))?(?:\s+(.+))?$/i);
+          if (!desktopCommand?.[2]?.trim()) {
+            stdout = isAr
+              ? 'استخدم /desktop open <app> أو /desktop click <label> أو /desktop drive press <key chord> لإدخال عام من لوحة المفاتيح. لعرض لقطات الشاشة، استخدم /desktop inspect في المحادثة.'
+              : 'Use /desktop open <app>, /desktop click <label>, or /desktop drive press <key chord> for global keyboard input. For screenshot output, use /desktop inspect in chat.';
+          } else {
+            const result = await bridge.runTool('desktop', {
+              action: 'quick',
+              command: desktopCommand[2].trim(),
+              ...(desktopCommand[1] ? { mode: 'drive' } : {}),
+            });
+            stdout = result.output || '';
+            stderr = result.ok ? '' : (result.error || 'Desktop command failed.');
+            exitCode = result.ok ? 0 : 1;
+            if (result.images?.length) {
+              stdout += `\n${result.images.length} screenshot(s) captured. Use /desktop inspect in chat to view desktop images.`;
+            }
+          }
+        } else if (trimmed === '/help') {
           const cmds = await bridge.fetchSlashCommands();
           stdout = cmds.length > 0
             ? cmds.map(c => `${(`/${c.name.replace(/^\//, '')}`).padEnd(18)} ${c.help || ''}`).join('\n')
-            : 'No slash commands returned by backend.';
+            : (isAr ? 'لم يُرجع المحرك أي أوامر شرطة مائلة.' : 'No slash commands returned by backend.');
         } else if (/^\/model(?:\s|$)/i.test(trimmed)) {
           const model = trimmed.slice('/model'.length).trim();
           if (model) {
@@ -457,11 +576,11 @@ export function TerminalPane({
             stdout = `Current effort: ${bridge.getModelInfo().effort || 'auto'}`;
           }
         } else if (trimmed === '/diff') {
-          const { diff } = await bridge.fetchDiff(workingDir);
+          const { diff } = await bridge.fetchDiff(commandCwd);
           stdout = diff || (isAr ? 'لا توجد تغييرات متتبعة.' : 'No tracked changes.');
         } else if (trimmed === '/cancel') {
           bridge.cancel();
-          stdout = 'Cancelled active generation.';
+          stdout = isAr ? 'تم إلغاء التوليد الجاري.' : 'Cancelled active generation.';
         } else if (trimmed === '/doctor') {
           const doc = await bridge.runDoctor();
           const checksStr = doc.checks.map(c => `[${c.status.toUpperCase()}] ${c.label}: ${c.detail}`).join('\n');
@@ -487,21 +606,21 @@ export function TerminalPane({
         setHistory(prev =>
           prev.map(item =>
             item.id === id
-              ? { ...item, stdout, stderr: stderr || undefined, exitCode, durationMs: duration }
+              ? { ...item, stdout: retainTerminalOutput(stdout, isAr) ?? '', stderr: retainTerminalOutput(stderr || undefined, isAr), exitCode, durationMs: duration }
               : item,
           ),
         );
       } else {
         // Real OS shell execution in active workingDir via bridge.shellExec
-        const res = await bridge.shellExec(trimmed, cwdRef.current || workingDir || undefined);
+        const res = await bridge.shellExec(trimmed, commandCwd || undefined);
         const duration = res.duration_ms ?? Math.round(performance.now() - startTime);
         setHistory(prev =>
           prev.map(item =>
             item.id === id
               ? {
                   ...item,
-                  stdout: res.stdout || '',
-                  stderr: res.stderr || undefined,
+                  stdout: retainTerminalOutput(res.stdout || '', isAr) ?? '',
+                  stderr: retainTerminalOutput(res.stderr || undefined, isAr),
                   exitCode: res.exit_code ?? 0,
                   durationMs: duration,
                 }
@@ -517,7 +636,7 @@ export function TerminalPane({
             ? {
                 ...item,
                 stdout: '',
-                stderr: err instanceof Error ? err.message : String(err),
+                stderr: retainTerminalOutput(errorMessage(err, isAr ? 'فشل الأمر.' : 'Command failed.'), isAr),
                 exitCode: 1,
                 durationMs: duration,
               }
@@ -607,9 +726,16 @@ export function TerminalPane({
 
   const handleCopyHistory = async () => {
     const raw = history.map(blockText).join('\n\n');
-    const copied = await copyTextToClipboard(raw);
+    const request = ++copyRequest.current;
+    window.clearTimeout(copyFeedbackTimer.current);
+    setCopyState('idle');
+    let copied = false;
+    try { copied = await copyTextToClipboard(raw); } catch { copied = false; }
+    if (request !== copyRequest.current) return;
     setCopyState(copied ? 'copied' : 'failed');
-    window.setTimeout(() => setCopyState('idle'), 2000);
+    copyFeedbackTimer.current = window.setTimeout(() => {
+      if (request === copyRequest.current) setCopyState('idle');
+    }, 2000);
   };
 
   const cwdName = folderName(cwd || workingDir || '');
@@ -617,9 +743,10 @@ export function TerminalPane({
   return (
     <>
       {isMaximized && (
-        <div className="fixed inset-0 z-30 bg-black/50" aria-hidden="true" onClick={() => setIsMaximized(false)} />
+        <div className="ac-backdrop fixed inset-0 z-30" aria-hidden="true" onClick={() => setIsMaximized(false)} />
       )}
       <div
+        ref={terminalRoot}
         className={cn(
           'flex flex-col bg-[var(--ac-term-bg)] border border-[var(--ac-term-border)] ac-terminal overflow-hidden h-full',
           isMaximized && 'fixed inset-4 z-40 shadow-2xl',
@@ -629,7 +756,7 @@ export function TerminalPane({
         onClick={focusPrompt}
       >
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 px-4 py-2 bg-[var(--ac-term-bar)] border-b border-[var(--ac-term-border)] shrink-0 select-none">
+        <div className="ac-terminal-header flex items-center justify-between gap-3 px-4 py-2 bg-[var(--ac-term-bar)] border-b border-[var(--ac-term-border)] shrink-0 select-none">
           <div className="flex items-center gap-2.5 min-w-0 text-xs">
             <Terminal size={14} className="text-ac-gold shrink-0" aria-hidden="true" />
             <span className="font-semibold text-[var(--ac-text)] shrink-0">{isAr ? 'الطرفية' : 'Terminal'}</span>
@@ -648,10 +775,11 @@ export function TerminalPane({
             )}
           </div>
 
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="ac-terminal-header-actions flex items-center gap-1 shrink-0">
             {onOpenChat && (
-              <button type="button" onClick={onOpenChat} className="ac-term-btn">
-                {isAr ? 'فتح المحادثة' : 'Open Chat'}
+              <button type="button" onClick={onOpenChat} className="ac-term-btn" aria-label={isAr ? 'فتح المحادثة' : 'Open chat'} title={isAr ? 'فتح المحادثة' : 'Open chat'}>
+                <MessageSquare size={13} aria-hidden="true" />
+                <span className="ac-term-label">{isAr ? 'فتح المحادثة' : 'Open Chat'}</span>
               </button>
             )}
             <button
@@ -660,9 +788,10 @@ export function TerminalPane({
               disabled={history.length === 0}
               className="ac-term-btn"
               title={isAr ? 'نسخ مخرجات الطرفية' : 'Copy all terminal output'}
+              aria-label={isAr ? 'نسخ مخرجات الطرفية' : 'Copy all terminal output'}
             >
               {copyState === 'copied' ? <Check size={13} className="text-[var(--ac-success)]" /> : <Copy size={13} />}
-              <span aria-live="polite">{copyState === 'copied' ? (isAr ? 'تم النسخ' : 'Copied') : copyState === 'failed' ? (isAr ? 'تعذر النسخ' : 'Copy failed') : (isAr ? 'نسخ' : 'Copy')}</span>
+              <span className="ac-term-label" data-feedback={copyState !== 'idle' || undefined} aria-live="polite">{copyState === 'copied' ? (isAr ? 'تم النسخ' : 'Copied') : copyState === 'failed' ? (isAr ? 'تعذر النسخ' : 'Copy failed') : (isAr ? 'نسخ' : 'Copy')}</span>
             </button>
             <button
               type="button"
@@ -670,9 +799,10 @@ export function TerminalPane({
               onClick={clearScreen}
               className="ac-term-btn hover:!text-[var(--ac-danger)]"
               title={isAr ? 'مسح الشاشة (Ctrl+L)' : 'Clear screen (Ctrl+L)'}
+              aria-label={isAr ? 'مسح الشاشة' : 'Clear screen'}
             >
               <Trash2 size={13} />
-              <span className="hidden sm:inline">{isAr ? 'مسح' : 'Clear'}</span>
+              <span className="ac-term-label hidden sm:inline">{isAr ? 'مسح' : 'Clear'}</span>
             </button>
             <button
               type="button"
@@ -721,6 +851,7 @@ export function TerminalPane({
                 if (output) output.scrollTop = output.scrollHeight;
               }}
               className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs text-[var(--ac-text)] border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] shadow-lg hover:bg-[var(--ac-control-hover)]"
+              aria-label={isAr ? 'الانتقال إلى أحدث مخرجات الطرفية' : 'Jump to the latest terminal output'}
             >
               <ArrowDown size={12} aria-hidden="true" />
               {isAr ? 'الانتقال إلى الأحدث' : 'Jump to latest'}
@@ -732,12 +863,12 @@ export function TerminalPane({
         <div className="relative shrink-0 border-t border-[var(--ac-term-border)] bg-[var(--ac-term-bar)] px-3 pt-2 pb-3 space-y-2">
           {popupOpen && (
             <div className="absolute inset-x-3 bottom-full z-10 mb-1 overflow-hidden rounded-lg border border-[var(--ac-term-border)] bg-[var(--ac-term-bar)] shadow-xl">
-              <ul id="terminal-suggestions" role="listbox" aria-label={isAr ? 'اقتراحات' : 'Suggestions'} className="max-h-56 overflow-y-auto py-1 font-mono text-[13px]" dir="ltr">
+              <ul id={suggestionsId} role="listbox" aria-label={isAr ? 'اقتراحات' : 'Suggestions'} className="max-h-56 overflow-y-auto py-1 font-mono text-[13px]" dir="ltr">
                 {suggestions.map((sug, i) => (
                   <SuggestionRow
                     key={sug.id}
+                    id={`${suggestionsId}-option-${i}`}
                     suggestion={sug}
-                    index={i}
                     active={i === selected}
                     typed={sug.kind === 'folder' ? (pathContext(inputVal)?.partial ?? '') : inputVal.trimStart()}
                     onPick={() => acceptSuggestion(i)}
@@ -754,7 +885,7 @@ export function TerminalPane({
           {history.length > 0 && (
             <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
               {QUICK_COMMANDS.map(qc => (
-                <button key={qc.cmd} type="button" disabled={isRunning} onClick={() => execute(qc.cmd)} className="ac-term-chip" title={qc.desc}>
+                <button key={qc.cmd} type="button" disabled={isRunning} onClick={() => execute(qc.cmd)} className="ac-term-chip" title={isAr ? qc.descAr : qc.desc}>
                   {qc.label}
                 </button>
               ))}
@@ -776,9 +907,9 @@ export function TerminalPane({
               onBlur={() => setInputFocused(false)}
               role="combobox"
               aria-expanded={popupOpen}
-              aria-controls="terminal-suggestions"
+              aria-controls={popupOpen ? suggestionsId : undefined}
               aria-autocomplete="list"
-              aria-activedescendant={popupOpen && selected >= 0 ? `terminal-suggestion-${selected}` : undefined}
+              aria-activedescendant={popupOpen && selected >= 0 ? `${suggestionsId}-option-${selected}` : undefined}
               onKeyDown={handleKeyDown}
               aria-label={isAr ? 'أمر الطرفية' : 'Shell command'}
               placeholder={isRunning ? (isAr ? 'جارٍ تنفيذ أمر…' : 'Waiting for the running command…') : (isAr ? 'أدخل أمرًا أو /help' : 'Type a command or /help')}
@@ -795,7 +926,7 @@ export function TerminalPane({
               disabled={isRunning || !inputVal.trim()}
               aria-label={isAr ? 'تنفيذ الأمر' : 'Run command'}
               title={isAr ? 'تنفيذ (Enter)' : 'Run (Enter)'}
-              className="flex items-center gap-1.5 rounded-md bg-[var(--ac-gold)] px-2 py-1 text-[11px] font-semibold text-ac-gold-text transition hover:brightness-110 disabled:opacity-35 disabled:hover:brightness-100 cursor-pointer"
+              className="flex min-h-10 items-center gap-1.5 rounded-md bg-[var(--ac-gold)] px-3 py-2 text-xs font-semibold text-ac-gold-text transition hover:brightness-110 disabled:opacity-35 disabled:hover:brightness-100 cursor-pointer"
             >
               {isRunning ? <Loader2 size={12} className="animate-spin" /> : <Play size={11} className="fill-current" />}
               <span className="hidden sm:inline">{isAr ? 'تنفيذ' : 'Run'}</span>
@@ -805,17 +936,17 @@ export function TerminalPane({
       </div>
     </>
   );
-}
+});
 
 function SuggestionRow({
+  id,
   suggestion,
-  index,
   active,
   typed,
   onPick,
 }: {
+  id: string;
   suggestion: Suggestion;
-  index: number;
   active: boolean;
   typed: string;
   onPick: () => void;
@@ -824,9 +955,10 @@ function SuggestionRow({
   const Icon = suggestion.kind === 'folder' ? Folder : suggestion.kind === 'history' ? Clock : suggestion.kind === 'slash' ? Command : Terminal;
   return (
     <li
-      id={`terminal-suggestion-${index}`}
+      id={id}
       role="option"
       aria-selected={active}
+      title={suggestion.detail ? `${suggestion.label} — ${suggestion.detail}` : suggestion.label}
       // mousedown, not click: the input must not lose focus when a row is picked.
       onMouseDown={e => {
         e.preventDefault();
@@ -842,7 +974,7 @@ function SuggestionRow({
         <span className="font-semibold text-[var(--ac-text)]">{suggestion.label.slice(0, matched)}</span>
         {suggestion.label.slice(matched)}
       </span>
-      {suggestion.detail && <span className="shrink-0 font-sans text-[11px] text-[var(--ac-text-dim)]">{suggestion.detail}</span>}
+      {suggestion.detail && <span className="max-w-[45%] shrink font-sans text-[11px] text-[var(--ac-text-dim)] truncate text-end">{suggestion.detail}</span>}
     </li>
   );
 }
@@ -863,7 +995,7 @@ function EmptyState({ isAr, disabled, onRun }: { isAr: boolean; disabled: boolea
       </div>
       <div className="flex flex-wrap items-center justify-center gap-1.5">
         {QUICK_COMMANDS.map(qc => (
-          <button key={qc.cmd} type="button" disabled={disabled} onClick={() => onRun(qc.cmd)} className="ac-term-chip" title={qc.desc}>
+          <button key={qc.cmd} type="button" disabled={disabled} onClick={() => onRun(qc.cmd)} className="ac-term-chip" title={isAr ? qc.descAr : qc.desc}>
             {qc.label}
           </button>
         ))}
@@ -890,35 +1022,77 @@ function useElapsed(running: boolean): number {
 const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: CommandHistoryItem; isAr: boolean }) {
   const running = item.exitCode === -1;
   const elapsed = useElapsed(running);
-  const [copied, setCopied] = useState(false);
-  const { lineCount, previewEnd } = useMemo(() => {
+  const stdoutId = useId();
+  const stderrId = useId();
+  const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const copyRequest = useRef(0);
+  const { lineCount, previewEnd, sizeLimited } = useMemo(() => {
+    if (running) return { lineCount: 0, previewEnd: 0, sizeLimited: false };
     const text = item.stdout;
+    const sizeLimited = text.length > COLLAPSE_CHARS;
     let lineCount = text ? 1 : 0;
-    let previewEnd = text.length;
+    let previewEnd = sizeLimited
+      ? Math.min(text.length, OUTPUT_PREVIEW_CHARS)
+      : text.length;
     for (let pos = text.indexOf('\n'); pos !== -1; pos = text.indexOf('\n', pos + 1)) {
-      if (lineCount === 16) previewEnd = pos;
+      if (lineCount === 16) previewEnd = Math.min(previewEnd, pos);
       if (pos + 1 < text.length) lineCount++;
+      if (lineCount > COLLAPSE_LINES) break;
     }
-    return { lineCount, previewEnd };
-  }, [item.stdout]);
-  const long = lineCount > COLLAPSE_LINES;
+    if (previewEnd < text.length && previewEnd > 0) {
+      const next = text.charCodeAt(previewEnd);
+      const previous = text.charCodeAt(previewEnd - 1);
+      if (next >= 0xdc00 && next <= 0xdfff && previous >= 0xd800 && previous <= 0xdbff) previewEnd--;
+    }
+    return { lineCount, previewEnd, sizeLimited };
+  }, [item.stdout, running]);
+  const long = lineCount > COLLAPSE_LINES || sizeLimited;
   const [expanded, setExpanded] = useState(false);
+  const [errorsExpanded, setErrorsExpanded] = useState(false);
   const hidden = long && !expanded;
+  const { errorLong, errorPreviewEnd } = useMemo(() => {
+    const text = item.stderr || '';
+    const sizeLimited = text.length > COLLAPSE_CHARS;
+    let lineCount = text ? 1 : 0;
+    let previewEnd = sizeLimited ? Math.min(text.length, OUTPUT_PREVIEW_CHARS) : text.length;
+    for (let pos = text.indexOf('\n'); pos !== -1; pos = text.indexOf('\n', pos + 1)) {
+      if (lineCount === 16) previewEnd = Math.min(previewEnd, pos);
+      if (pos + 1 < text.length) lineCount++;
+      if (lineCount > COLLAPSE_LINES) break;
+    }
+    if (previewEnd < text.length && previewEnd > 0) {
+      const next = text.charCodeAt(previewEnd);
+      const previous = text.charCodeAt(previewEnd - 1);
+      if (next >= 0xdc00 && next <= 0xdfff && previous >= 0xd800 && previous <= 0xdbff) previewEnd--;
+    }
+    return { errorLong: lineCount > COLLAPSE_LINES || sizeLimited, errorPreviewEnd: previewEnd };
+  }, [item.stderr]);
+  const errorsHidden = errorLong && !errorsExpanded;
   const output = useMemo(
-    () => renderAnsi(hidden ? item.stdout.slice(0, previewEnd) : item.stdout),
-    [hidden, item.stdout, previewEnd],
+    () => running ? null : renderAnsi(hidden ? item.stdout.slice(0, previewEnd) : item.stdout),
+    [hidden, item.stdout, previewEnd, running],
   );
-  const errors = useMemo(() => item.stderr ? renderAnsi(item.stderr) : null, [item.stderr]);
+  const errors = useMemo(
+    () => !running && item.stderr ? renderAnsi(errorsHidden ? item.stderr.slice(0, errorPreviewEnd) : item.stderr) : null,
+    [errorPreviewEnd, errorsHidden, item.stderr, running],
+  );
   useEffect(() => {
-    if (!copied) return;
-    const timer = window.setTimeout(() => setCopied(false), 1500);
+    if (copyStatus === 'idle') return;
+    const request = copyRequest.current;
+    const timer = window.setTimeout(() => {
+      if (copyRequest.current === request) setCopyStatus('idle');
+    }, copyStatus === 'copied' ? 1500 : 2500);
     return () => window.clearTimeout(timer);
-  }, [copied]);
+  }, [copyStatus]);
+
+  useEffect(() => () => { copyRequest.current++; }, []);
 
   const copyBlock = async () => {
-    const ok = await copyTextToClipboard(blockText(item));
-    if (!ok) return;
-    setCopied(true);
+    const request = ++copyRequest.current;
+    setCopyStatus('idle');
+    let copied = false;
+    try { copied = await copyTextToClipboard(blockText(item)); } catch { copied = false; }
+    if (copyRequest.current === request) setCopyStatus(copied ? 'copied' : 'failed');
   };
 
   return (
@@ -926,23 +1100,46 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
       <div className="flex items-center gap-2 text-[var(--ac-text-muted)]">
         <span className="text-[var(--ac-success)] font-bold select-none" aria-hidden="true">❯</span>
         <span className="min-w-0 break-all text-[var(--ac-text)] font-semibold">{item.command}</span>
+        {item.workingDir && (
+          <span
+            className="min-w-0 max-w-[35%] truncate text-[10px] text-[var(--ac-text-dim)]"
+            title={item.workingDir}
+            dir="ltr"
+          >
+            {folderName(item.workingDir)}
+          </span>
+        )}
         <div className="ml-auto shrink-0 flex items-center gap-2 text-[10px] select-none">
           {!running && (
             <button
               type="button"
               onClick={copyBlock}
-              aria-label={isAr ? 'نسخ هذا الأمر ومخرجاته' : 'Copy this command and its output'}
-              title={isAr ? 'نسخ' : 'Copy'}
+              aria-label={copyStatus === 'failed'
+                ? (isAr ? 'تعذر نسخ الأمر ومخرجاته' : 'Could not copy command and output')
+                : copyStatus === 'copied'
+                  ? (isAr ? 'تم نسخ الأمر ومخرجاته' : 'Command and output copied')
+                  : (isAr ? 'نسخ هذا الأمر ومخرجاته' : 'Copy this command and its output')}
+              title={copyStatus === 'failed'
+                ? (isAr ? 'تعذر النسخ' : 'Copy failed')
+                : copyStatus === 'copied' ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ' : 'Copy')}
+              aria-live="polite"
               className="rounded p-1 text-[var(--ac-text-dim)] opacity-0 transition-opacity hover:text-[var(--ac-text)] focus-visible:opacity-100 group-hover:opacity-100"
             >
-              {copied ? <Check size={12} className="text-[var(--ac-success)]" /> : <Copy size={12} />}
+              {copyStatus === 'copied' ? <Check size={12} className="text-[var(--ac-success)]" /> : copyStatus === 'failed' ? <AlertTriangle size={12} className="text-[var(--ac-danger)]" /> : <Copy size={12} />}
             </button>
           )}
+          {!running && <span className="sr-only" role={copyStatus === 'failed' ? 'alert' : 'status'} aria-live="polite">
+            {copyStatus === 'copied'
+              ? (isAr ? 'تم نسخ الأمر ومخرجاته' : 'Command and output copied')
+              : copyStatus === 'failed'
+                ? (isAr ? 'تعذر نسخ الأمر ومخرجاته إلى الحافظة' : 'Could not copy command and output to the clipboard')
+                : ''}
+          </span>}
           {!running && !item.quiet && (
             <span
               className={cn(
                 'px-1.5 rounded font-bold leading-4',
-                item.exitCode === 0 ? 'bg-emerald-500/15 text-[var(--ac-success)]' : 'bg-rose-500/15 text-[var(--ac-danger)]',
+                item.exitCode === 0 ? 'bg-[var(--ac-success-bg)] text-[var(--ac-success)]' : 'bg-[var(--ac-danger-bg)] text-[var(--ac-danger)]',
               )}
             >
               {item.exitCode === 0 ? 'ok' : `exit ${item.exitCode}`}
@@ -964,6 +1161,7 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
           {item.stdout && (
             <div className="relative">
               <pre
+                id={stdoutId}
                 className={cn(
                   'whitespace-pre-wrap pl-4 text-[var(--ac-text)] leading-relaxed overflow-x-auto',
                   hidden && 'max-h-[calc(1.625em*16)] overflow-y-hidden',
@@ -978,18 +1176,35 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
               type="button"
               onClick={() => setExpanded(v => !v)}
               aria-expanded={expanded}
+              aria-controls={stdoutId}
               className="ml-4 flex items-center gap-1 text-[11px] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]"
             >
               {expanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
               {expanded
                 ? (isAr ? 'عرض أقل' : 'Show less')
-                : (isAr ? `عرض كل ${lineCount} سطرًا` : `Show all ${lineCount} lines`)}
+                : (isAr ? 'عرض كل المخرجات' : 'Show full output')}
             </button>
           )}
           {item.stderr && (
-            <pre className="whitespace-pre-wrap pl-4 text-[var(--ac-danger)] leading-relaxed overflow-x-auto bg-[var(--ac-danger-bg)] px-3 py-2 rounded-md border-l-2 border-[var(--ac-danger)]">
-              {errors}
-            </pre>
+            <div>
+              <pre id={stderrId} className="whitespace-pre-wrap pl-4 text-[var(--ac-danger)] leading-relaxed overflow-x-auto bg-[var(--ac-danger-bg)] px-3 py-2 rounded-md border-l-2 border-[var(--ac-danger)]">
+                {errors}
+              </pre>
+              {errorLong && (
+                <button
+                  type="button"
+                  onClick={() => setErrorsExpanded(value => !value)}
+                  aria-expanded={errorsExpanded}
+                  aria-controls={stderrId}
+                  className="ml-4 flex min-h-11 items-center gap-1 text-[11px] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
+                >
+                  {errorsExpanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
+                  {errorsExpanded
+                    ? (isAr ? 'عرض أقل من تفاصيل الخطأ' : 'Show less error output')
+                    : (isAr ? 'عرض كل تفاصيل الخطأ' : 'Show full error output')}
+                </button>
+              )}
+            </div>
           )}
           {!item.stdout && !item.stderr && !item.quiet && (
             <p className="pl-4 text-[var(--ac-text-dim)]">{isAr ? '(لا توجد مخرجات)' : '(no output)'}</p>

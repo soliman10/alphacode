@@ -1,12 +1,13 @@
 use super::diff_utils::{
-    create_text_atomically, generate_diff_with_start_bounded, remove_file_if_matches,
-    write_text_atomically,
+    create_text_atomically, generate_diff_with_start_bounded, path_identity, read_editable_text,
+    remove_file_if_matches, write_text_atomically,
 };
 use super::{Tool, ToolContext, ToolOutput};
 use crate::alphacode_tool_core::io_error_with_path;
 use anyhow::{Context as _, Result, bail, ensure};
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::Path;
 
 pub struct PatchTool;
@@ -133,8 +134,15 @@ impl Tool for PatchTool {
         // protected paths even though this tool takes unified diffs.
         let risk_ctx =
             crate::alphacode_command_risk::RiskContext::from_env(ctx.working_dir.clone());
+        let mut claimed_paths = HashSet::new();
         for patch in &patches {
             let resolved = ctx.resolve_path_guarded(Path::new(patch.path))?;
+            if !claimed_paths.insert(path_identity(&resolved)) {
+                anyhow::bail!(
+                    "Patch contains multiple file sections for '{}'. No changes applied.",
+                    patch.path
+                );
+            }
             if crate::alphacode_command_risk::is_catastrophic_target(&resolved, &risk_ctx) {
                 return Err(anyhow::anyhow!(
                     "Refused: '{}' resolves to a protected path ({}). No changes applied.",
@@ -411,7 +419,9 @@ async fn apply_patch_with_diff(patch: &FilePatch<'_>, path: &Path) -> Result<(St
     let old_content = if patch.is_new {
         String::new()
     } else {
-        tokio::fs::read_to_string(path).await?
+        // Same 64 MiB cap as the other editing tools; this read was
+        // previously unbounded.
+        read_editable_text(path).await?
     };
     let new_content = apply_hunks(&old_content, &patch.hunks)?;
 

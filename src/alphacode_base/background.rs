@@ -11,13 +11,63 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Instant;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{Mutex, RwLock, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant as TokioInstant, MissedTickBehavior};
+
+/// Bound how much background task output is loaded into memory at once.
+const MAX_BACKGROUND_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
+
+fn task_status_lock(task_id: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
+    let locks = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut locks = locks.lock().unwrap_or_else(|error| error.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(task_id).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(task_id.to_string(), Arc::downgrade(&lock));
+    lock
+}
+
+async fn read_background_output(path: &std::path::Path) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut file = fs::File::open(path).await.ok()?;
+    let length = file.metadata().await.ok()?.len();
+    let mut bytes = Vec::with_capacity(length.min(MAX_BACKGROUND_OUTPUT_BYTES) as usize);
+    if length <= MAX_BACKGROUND_OUTPUT_BYTES {
+        (&mut file)
+            .take(MAX_BACKGROUND_OUTPUT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .ok()?;
+        if bytes.len() as u64 > MAX_BACKGROUND_OUTPUT_BYTES {
+            bytes.truncate(MAX_BACKGROUND_OUTPUT_BYTES as usize);
+            bytes.extend_from_slice(b"\n[alphacode: background output truncated]\n");
+        }
+        return Some(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    use tokio::io::AsyncSeekExt;
+    use tokio::io::SeekFrom;
+    let half = MAX_BACKGROUND_OUTPUT_BYTES / 2;
+    (&mut file).take(half).read_to_end(&mut bytes).await.ok()?;
+    file.seek(SeekFrom::End(-(half as i64))).await.ok()?;
+    let start = bytes.len();
+    (&mut file).take(half).read_to_end(&mut bytes).await.ok()?;
+    bytes.splice(
+        start..start,
+        b"\n[alphacode: middle of background output omitted]\n"
+            .iter()
+            .copied(),
+    );
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
 
 mod model;
 
@@ -139,6 +189,12 @@ impl BackgroundTaskManager {
         mut status: TaskStatusFile,
         status_path: &std::path::Path,
     ) -> TaskStatusFile {
+        let status_lock = task_status_lock(&status.task_id);
+        let _status_guard = status_lock.lock().await;
+        let Some(current_status) = self.read_status_file(status_path).await else {
+            return status;
+        };
+        status = current_status;
         if status.status != BackgroundTaskStatus::Running || !status.detached {
             return status;
         }
@@ -154,7 +210,9 @@ impl BackgroundTaskManager {
         }
 
         let output_path = self.output_path_for(&status.task_id);
-        let output = fs::read_to_string(&output_path).await.unwrap_or_default();
+        let output = read_background_output(&output_path)
+            .await
+            .unwrap_or_default();
         let exit_code = reaped_exit.or_else(|| Self::parse_exit_code_from_output(&output));
         let completed_at = Utc::now();
         let duration_secs = Self::status_duration_secs(&status.started_at, completed_at);
@@ -254,6 +312,12 @@ impl BackgroundTaskManager {
         mut status: TaskStatusFile,
         status_path: &std::path::Path,
     ) -> TaskStatusFile {
+        let status_lock = task_status_lock(&status.task_id);
+        let _status_guard = status_lock.lock().await;
+        let Some(current_status) = self.read_status_file(status_path).await else {
+            return status;
+        };
+        status = current_status;
         if !Self::status_is_reconcilable_orphan(&status) {
             return status;
         }
@@ -279,7 +343,9 @@ impl BackgroundTaskManager {
         self.write_status_file(status_path, &status).await;
 
         let output_path = self.output_path_for(&status.task_id);
-        let output = fs::read_to_string(&output_path).await.unwrap_or_default();
+        let output = read_background_output(&output_path)
+            .await
+            .unwrap_or_default();
         let output_preview = if output.len() > 500 {
             format!("{}...", crate::util::truncate_str(&output, 500))
         } else {
@@ -555,6 +621,8 @@ impl BackgroundTaskManager {
             };
 
             let (notify_flag, wake_flag) = *delivery_flags_rx.borrow();
+            let status_lock = task_status_lock(&task_id_clone);
+            let _status_guard = status_lock.lock().await;
             let prior_status = tokio::fs::read_to_string(&status_path_clone)
                 .await
                 .ok()
@@ -605,7 +673,7 @@ impl BackgroundTaskManager {
             tasks_for_prune.write().await.remove(&task_id_clone);
 
             // Read output preview for notification
-            let output_preview = tokio::fs::read_to_string(&output_path_clone)
+            let output_preview = read_background_output(&output_path_clone)
                 .await
                 .map(|s| {
                     if s.len() > 500 {
@@ -645,6 +713,7 @@ impl BackgroundTaskManager {
             started_at_rfc3339,
             delivery_flags: delivery_flags_tx,
             handle,
+            cancel: None,
             live_output: None,
         };
 
@@ -766,12 +835,28 @@ impl BackgroundTaskManager {
         let (delivery_flags_tx, delivery_flags_rx) = watch::channel((notify, wake));
         let tasks_for_prune = Arc::clone(&self.tasks);
         let (registered_tx, registered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<String>();
 
         let wrapper_handle = tokio::spawn(async move {
             // The monitor owns cancellation of the adopted task as well as its
             // result. Aborting only the monitor must never detach tool work.
             let _task_ownership = pending_adoption;
-            let tool_result = handle.await;
+            let mut handle = handle;
+            let abort_handle = handle.abort_handle();
+            let tool_result = tokio::select! {
+                biased;
+                result = &mut handle => result.map_err(anyhow::Error::from),
+                reason = &mut cancel_rx => {
+                    let reason = reason.unwrap_or_else(|_| "Background task cancelled".to_string());
+                    // Cancel the underlying task and wait for its future to
+                    // drop, so process-tree guards and other `kill_on_drop`
+                    // resources are released before this wrapper reports
+                    // completion or the server exits.
+                    abort_handle.abort();
+                    let _ = handle.await;
+                    Err(anyhow::anyhow!(reason))
+                }
+            };
             let duration_secs = started_at.elapsed().as_secs_f64();
 
             let (status, exit_code, error, output_text) = match tool_result {
@@ -842,15 +927,17 @@ impl BackgroundTaskManager {
                 if let Err(error) =
                     crate::alphacode_core::fs::set_permissions_owner_only(&output_path_clone)
                 {
-                    tracing::warn!(
+                    crate::alphacode_logging::warn(&format!(
                         "Failed to restrict background output file {} to owner-only: {}",
                         output_path_clone.display(),
                         error
-                    );
+                    ));
                 }
             }
 
             let (notify_flag, wake_flag) = *delivery_flags_rx.borrow();
+            let status_lock = task_status_lock(&task_id_clone);
+            let _status_guard = status_lock.lock().await;
             let prior_status = tokio::fs::read_to_string(&status_path_clone)
                 .await
                 .ok()
@@ -931,6 +1018,7 @@ impl BackgroundTaskManager {
             started_at_rfc3339: initial_status.started_at.clone(),
             delivery_flags: delivery_flags_tx,
             handle: wrapper_handle,
+            cancel: Some(cancel_tx),
             live_output,
         };
 
@@ -1020,7 +1108,7 @@ impl BackgroundTaskManager {
             }
         }
         let output_path = self.output_path_for(task_id);
-        fs::read_to_string(&output_path).await.ok()
+        read_background_output(&output_path).await
     }
 
     /// Wait for a task to finish, emit progress, or reach the caller's maximum wait.
@@ -1204,6 +1292,8 @@ impl BackgroundTaskManager {
         progress: BackgroundTaskProgress,
         event_kind: BackgroundTaskEventKind,
     ) -> Result<Option<TaskStatusFile>> {
+        let status_lock = task_status_lock(task_id);
+        let _status_guard = status_lock.lock().await;
         let status_path = self.status_path_for(task_id);
         let Some(mut status) = self.read_status_file(&status_path).await else {
             return Ok(None);
@@ -1261,6 +1351,8 @@ impl BackgroundTaskManager {
         notify: bool,
         wake: bool,
     ) -> Result<Option<TaskStatusFile>> {
+        let status_lock = task_status_lock(task_id);
+        let _status_guard = status_lock.lock().await;
         let (notify, wake) = normalize_delivery(notify, wake);
         let status_path = self.status_path_for(task_id);
         let Some(mut status) = self.read_status_file(&status_path).await else {
@@ -1311,31 +1403,74 @@ impl BackgroundTaskManager {
         task_id: &str,
         _graceful_timeout: std::time::Duration,
     ) -> Result<bool> {
-        let mut tasks = self.tasks.write().await;
-        if let Some(task) = tasks.remove(task_id) {
-            task.handle.abort();
+        let task = {
+            let mut tasks = self.tasks.write().await;
+            tasks.remove(task_id)
+        };
+        if let Some(task) = task {
+            let RunningTask {
+                task_id,
+                tool_name,
+                display_name,
+                session_id,
+                status_path,
+                started_at,
+                started_at_rfc3339,
+                delivery_flags,
+                handle,
+                cancel,
+                ..
+            } = task;
+
+            if let Some(cancel) = cancel {
+                // Adopted work is owned by its wrapper. Signal that wrapper so
+                // it aborts and awaits the actual tool future, persists the
+                // terminal result, and publishes the completion event. Aborting
+                // the wrapper directly would detach the underlying tool work.
+                let _ = cancel.send("Cancelled by user".to_string());
+                let _ = handle.await;
+                return Ok(true);
+            }
+
+            // Manager-owned work is the tracked task itself. Await its abort
+            // before persisting a terminal status so callers never observe a
+            // failed cancellation while the work is still being torn down.
+            handle.abort();
+            let _ = handle.await;
 
             // Update status file
-            let (notify_flag, wake_flag) = *task.delivery_flags.borrow();
+            let (notify_flag, wake_flag) = *delivery_flags.borrow();
+            let status_lock = task_status_lock(&task_id);
+            let _status_guard = status_lock.lock().await;
+            let prior_status = tokio::fs::read_to_string(&status_path)
+                .await
+                .ok()
+                .and_then(|content| serde_json::from_str::<TaskStatusFile>(&content).ok());
+            let prior_progress = prior_status
+                .as_ref()
+                .and_then(|status| status.progress.clone());
+            let prior_event_history = prior_status
+                .map(|status| status.event_history)
+                .unwrap_or_default();
             let mut final_status = TaskStatusFile {
-                task_id: task.task_id,
-                tool_name: task.tool_name,
-                display_name: task.display_name,
-                session_id: task.session_id,
+                task_id,
+                tool_name,
+                display_name,
+                session_id,
                 status: BackgroundTaskStatus::Failed,
                 exit_code: None,
                 error: Some("Cancelled by user".to_string()),
-                started_at: task.started_at_rfc3339,
+                started_at: started_at_rfc3339,
                 completed_at: Some(chrono::Utc::now().to_rfc3339()),
-                duration_secs: Some(task.started_at.elapsed().as_secs_f64()),
+                duration_secs: Some(started_at.elapsed().as_secs_f64()),
                 pid: None,
                 owner_pid: Some(std::process::id()),
                 owner_instance: Some(model::process_instance_token().to_string()),
                 detached: false,
                 notify: notify_flag,
                 wake: wake_flag,
-                progress: None,
-                event_history: Vec::new(),
+                progress: prior_progress,
+                event_history: prior_event_history,
             };
             let event_status = final_status.status.clone();
             let event_exit_code = final_status.exit_code;
@@ -1344,12 +1479,35 @@ impl BackgroundTaskManager {
                 &mut final_status,
                 terminal_event_record(event_status, event_exit_code, event_error.as_deref()),
             );
-            persist_status_async(&task.status_path, &final_status).await;
+            persist_status_async(&status_path, &final_status).await;
+
+            let output_file = self.output_path_for(&final_status.task_id);
+            let output_preview = read_background_output(&output_file)
+                .await
+                .map(|output| {
+                    if output.len() > 500 {
+                        format!("{}...", crate::util::truncate_str(&output, 500))
+                    } else {
+                        output
+                    }
+                })
+                .unwrap_or_default();
+            Bus::global().publish(BusEvent::BackgroundTaskCompleted(BackgroundTaskCompleted {
+                task_id: final_status.task_id.clone(),
+                tool_name: final_status.tool_name.clone(),
+                display_name: final_status.display_name.clone(),
+                session_id: final_status.session_id.clone(),
+                status: final_status.status.clone(),
+                exit_code: final_status.exit_code,
+                output_preview,
+                output_file,
+                duration_secs: final_status.duration_secs.unwrap_or_default(),
+                notify: final_status.notify,
+                wake: final_status.wake,
+            }));
 
             Ok(true)
         } else {
-            drop(tasks);
-
             let status_path = self.status_path_for(task_id);
             let Some(mut status) = self.read_status_file(&status_path).await else {
                 return Ok(false);
@@ -1396,17 +1554,38 @@ impl BackgroundTaskManager {
 
             #[cfg(unix)]
             {
-                let _ = crate::platform::signal_detached_process_group(pid, libc::SIGTERM);
+                if let Err(error) =
+                    crate::platform::signal_detached_process_group(pid, libc::SIGTERM)
+                    && crate::platform::is_detached_process_group_running(pid)
+                {
+                    return Err(error.into());
+                }
                 tokio::time::sleep(_graceful_timeout).await;
-                if crate::platform::is_process_running(pid) {
-                    let _ = crate::platform::signal_detached_process_group(pid, libc::SIGKILL);
+                if crate::platform::is_detached_process_group_running(pid)
+                    && let Err(error) =
+                        crate::platform::signal_detached_process_group(pid, libc::SIGKILL)
+                    && crate::platform::is_detached_process_group_running(pid)
+                {
+                    return Err(error.into());
                 }
             }
             #[cfg(windows)]
             {
-                let _ = crate::platform::signal_detached_process_group(pid, 0);
+                if let Err(error) = crate::platform::signal_detached_process_group(pid, 0)
+                    && crate::platform::is_process_running(pid)
+                {
+                    return Err(error.into());
+                }
             }
 
+            let status_lock = task_status_lock(&status.task_id);
+            let _status_guard = status_lock.lock().await;
+            let Some(mut status) = self.read_status_file(&status_path).await else {
+                return Ok(false);
+            };
+            if status.status != BackgroundTaskStatus::Running || !status.detached {
+                return Ok(false);
+            }
             let completed_at = Utc::now();
             status.status = BackgroundTaskStatus::Failed;
             status.exit_code = None;
@@ -1421,6 +1600,30 @@ impl BackgroundTaskManager {
                 terminal_event_record(event_status, event_exit_code, event_error.as_deref()),
             );
             self.write_status_file(&status_path, &status).await;
+            let output_file = self.output_path_for(&status.task_id);
+            let output_preview = read_background_output(&output_file)
+                .await
+                .map(|output| {
+                    if output.len() > 500 {
+                        format!("{}...", crate::util::truncate_str(&output, 500))
+                    } else {
+                        output
+                    }
+                })
+                .unwrap_or_default();
+            Bus::global().publish(BusEvent::BackgroundTaskCompleted(BackgroundTaskCompleted {
+                task_id: status.task_id.clone(),
+                tool_name: status.tool_name.clone(),
+                display_name: status.display_name.clone(),
+                session_id: status.session_id.clone(),
+                status: status.status.clone(),
+                exit_code: status.exit_code,
+                output_preview,
+                output_file,
+                duration_secs: status.duration_secs.unwrap_or_default(),
+                notify: status.notify,
+                wake: status.wake,
+            }));
             Ok(true)
         }
     }
@@ -1438,6 +1641,28 @@ impl BackgroundTaskManager {
     ///
     /// Returns the number of tasks finalized.
     pub async fn abort_live_tasks_for_reload(&self) -> usize {
+        self.abort_live_tasks(
+            "Interrupted by server reload: the owning server process was replaced before the task finished",
+        )
+        .await
+    }
+
+    /// Abort every live in-process task before the server process exits.
+    ///
+    /// A normal process exit (or `std::process::exit`) runs no task
+    /// destructors, so running background commands would otherwise keep their
+    /// child process trees alive and leave their status files `Running` until
+    /// the next server startup happens to reconcile them.
+    ///
+    /// Returns the number of tasks finalized.
+    pub async fn abort_live_tasks_for_shutdown(&self) -> usize {
+        self.abort_live_tasks(
+            "Interrupted by server shutdown: the owning server process exited before the task finished",
+        )
+        .await
+    }
+
+    async fn abort_live_tasks(&self, reason: &str) -> usize {
         let tasks: Vec<RunningTask> = {
             let mut map = self.tasks.write().await;
             map.drain().map(|(_, task)| task).collect()
@@ -1445,22 +1670,39 @@ impl BackgroundTaskManager {
         let mut finalized = 0;
 
         for task in tasks {
-            task.handle.abort();
-            // Wait (bounded) for the aborted future to actually drop, so
-            // kill_on_drop children are killed before the upcoming exec.
+            let cancel_requested = task.cancel.is_some();
+            if let Some(cancel) = task.cancel {
+                // Adopted tasks own their underlying tool future inside a
+                // wrapper. Signal the wrapper so it can cancel and await that
+                // future (dropping process-tree guards) before the wrapper
+                // writes its terminal status; aborting only the wrapper would
+                // leave the underlying future's cancellation asynchronous.
+                let _ = cancel.send(reason.to_string());
+            } else {
+                task.handle.abort();
+            }
+            // Wait (bounded) for the aborted/cancelled future to actually
+            // drop, so kill_on_drop children and process-tree guards run
+            // before the upcoming exec or process exit.
             let _ = tokio::time::timeout(Duration::from_secs(2), task.handle).await;
 
+            let status_lock = task_status_lock(&task.task_id);
+            let _status_guard = status_lock.lock().await;
             let (notify_flag, wake_flag) = *task.delivery_flags.borrow();
             let prior_status = self.read_status_file(&task.status_path).await;
             // If the task won the race and finished naturally, keep its real
-            // terminal status instead of stamping it as interrupted.
-            if prior_status
-                .as_ref()
-                .is_some_and(|status| status.status != BackgroundTaskStatus::Running)
+            // terminal status instead of stamping it as interrupted. A task
+            // whose wrapper reported our cancellation reason is a finalized
+            // cancellation, not a natural completion.
+            if let Some(status) = prior_status.as_ref()
+                && status.status != BackgroundTaskStatus::Running
             {
+                if cancel_requested && status.error.as_deref() == Some(reason) {
+                    finalized += 1;
+                }
                 continue;
             }
-            let error = "Interrupted by server reload: the owning server process was replaced before the task finished".to_string();
+            let error = reason.to_string();
             let mut final_status = TaskStatusFile {
                 task_id: task.task_id,
                 tool_name: task.tool_name,
@@ -1494,6 +1736,32 @@ impl BackgroundTaskManager {
             );
             self.write_status_file(&task.status_path, &final_status)
                 .await;
+            if !cancel_requested {
+                let output_file = self.output_path_for(&final_status.task_id);
+                let output_preview = read_background_output(&output_file)
+                    .await
+                    .map(|output| {
+                        if output.len() > 500 {
+                            format!("{}...", crate::util::truncate_str(&output, 500))
+                        } else {
+                            output
+                        }
+                    })
+                    .unwrap_or_default();
+                Bus::global().publish(BusEvent::BackgroundTaskCompleted(BackgroundTaskCompleted {
+                    task_id: final_status.task_id.clone(),
+                    tool_name: final_status.tool_name.clone(),
+                    display_name: final_status.display_name.clone(),
+                    session_id: final_status.session_id.clone(),
+                    status: final_status.status.clone(),
+                    exit_code: final_status.exit_code,
+                    output_preview,
+                    output_file,
+                    duration_secs: final_status.duration_secs.unwrap_or_default(),
+                    notify: final_status.notify,
+                    wake: final_status.wake,
+                }));
+            }
             finalized += 1;
         }
 
@@ -1520,8 +1788,7 @@ impl BackgroundTaskManager {
             removed_files: 0,
             skipped_running_files: 0,
         };
-        let cutoff =
-            std::time::SystemTime::now() - std::time::Duration::from_secs(max_age_hours * 3600);
+        let cutoff = cleanup_cutoff(std::time::SystemTime::now(), max_age_hours);
 
         if let Ok(mut entries) = fs::read_dir(&self.output_dir).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
@@ -1714,11 +1981,11 @@ fn persist_status_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     // future temp-file change cannot silently widen it.
     #[cfg(unix)]
     if let Err(error) = crate::alphacode_core::fs::set_permissions_owner_only(path) {
-        tracing::warn!(
+        crate::alphacode_logging::warn(&format!(
             "Failed to restrict background status file {} to owner-only: {}",
             path.display(),
             error
-        );
+        ));
     }
     Ok(())
 }
@@ -1728,7 +1995,11 @@ fn persist_status_sync(path: &std::path::Path, status: &TaskStatusFile) {
         .map_err(anyhow::Error::from)
         .and_then(|bytes| persist_status_bytes(path, &bytes));
     if let Err(error) = result {
-        tracing::warn!("Failed to write status file {}: {}", path.display(), error);
+        crate::alphacode_logging::warn(&format!(
+            "Failed to write status file {}: {}",
+            path.display(),
+            error
+        ));
     }
 }
 
@@ -1736,22 +2007,40 @@ async fn persist_status_async(path: &std::path::Path, status: &TaskStatusFile) {
     let bytes = match serde_json::to_vec_pretty(status) {
         Ok(bytes) => bytes,
         Err(error) => {
-            tracing::warn!(
+            crate::alphacode_logging::warn(&format!(
                 "Failed to serialize status file {}: {}",
                 path.display(),
                 error
-            );
+            ));
             return;
         }
     };
     let owned_path = path.to_path_buf();
     match tokio::task::spawn_blocking(move || persist_status_bytes(&owned_path, &bytes)).await {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            tracing::warn!("Failed to write status file {}: {}", path.display(), error)
-        }
-        Err(error) => tracing::warn!("Status writer failed for {}: {}", path.display(), error),
+        Ok(Err(error)) => crate::alphacode_logging::warn(&format!(
+            "Failed to write status file {}: {}",
+            path.display(),
+            error
+        )),
+        Err(error) => crate::alphacode_logging::warn(&format!(
+            "Status writer failed for {}: {}",
+            path.display(),
+            error
+        )),
     }
+}
+
+/// Oldest modification time a cleanup pass may remove: `now` minus
+/// `max_age_hours`. The hour count is caller-supplied and unbounded, so
+/// the multiplication saturates and an unrepresentable cutoff falls
+/// back to the epoch — the safe direction, since a cutoff at the epoch
+/// matches no files and an absurd retention request deletes nothing
+/// instead of panicking or wrapping into deleting everything.
+fn cleanup_cutoff(now: std::time::SystemTime, max_age_hours: u64) -> std::time::SystemTime {
+    let max_age = std::time::Duration::from_secs(max_age_hours.saturating_mul(3600));
+    now.checked_sub(max_age)
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
 }
 
 /// Catch execution panics without holding a thread-local suppression guard

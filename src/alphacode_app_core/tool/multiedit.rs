@@ -1,5 +1,6 @@
 use super::diff_utils::{
-    build_file_touch_preview, generate_diff_summary_bounded, write_text_atomically,
+    build_file_touch_preview, generate_diff_summary_bounded, read_editable_text,
+    write_text_atomically,
 };
 use super::edit::{
     Located, count_overlapping_matches, locate_edit_region, normalize_replacement_line_endings,
@@ -17,6 +18,9 @@ use std::path::Path;
 use super::diff_utils::generate_diff_summary;
 
 pub struct MultiEditTool;
+
+const MAX_EDIT_OPERATIONS: usize = 100;
+const MAX_EDIT_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
 impl MultiEditTool {
     pub fn new() -> Self {
@@ -84,11 +88,11 @@ impl Tool for MultiEditTool {
                 "intent": super::intent_schema_property(),
                 "file_path": {
                     "type": "string",
-                    "description": "Path to an existing text file. Aliases: path, file, filename."
+                    "description": "Path to an existing UTF-8 text file (maximum 64 MiB). Aliases: path, file, filename."
                 },
                 "edits": {
                     "type": "array",
-                    "description": "Array of edit operations to apply sequentially",
+                    "description": "Apply 1 to 100 edits sequentially. Combined old_string and new_string text is limited to 4 MiB; target files are limited to 64 MiB.",
                     "items": {
                         "type": "object",
                         "required": ["old_string", "new_string"],
@@ -107,7 +111,8 @@ impl Tool for MultiEditTool {
                             }
                         }
                     },
-                    "minItems": 1
+                    "minItems": 1,
+                    "maxItems": 100
                 }
             }
         })
@@ -126,6 +131,20 @@ impl Tool for MultiEditTool {
                 "multiedit requires at least one edit operation"
             ));
         }
+        anyhow::ensure!(
+            params.edits.len() <= MAX_EDIT_OPERATIONS,
+            "multiedit accepts at most {MAX_EDIT_OPERATIONS} operations"
+        );
+        let edit_text_bytes = params.edits.iter().fold(0usize, |total, edit| {
+            total
+                .saturating_add(edit.old_string.len())
+                .saturating_add(edit.new_string.len())
+        });
+        anyhow::ensure!(
+            edit_text_bytes <= MAX_EDIT_TEXT_BYTES,
+            "multiedit old_string and new_string values exceed the {} MiB total limit",
+            MAX_EDIT_TEXT_BYTES / (1024 * 1024)
+        );
 
         let path = ctx.resolve_path_guarded(Path::new(&params.file_path))?;
 
@@ -136,7 +155,7 @@ impl Tool for MultiEditTool {
             ));
         }
 
-        let original_content = tokio::fs::read_to_string(&path)
+        let original_content = read_editable_text(&path)
             .await
             .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
         let mut content = original_content.clone();
@@ -171,22 +190,28 @@ impl Tool for MultiEditTool {
                     continue;
                 }
             };
-            let possible_matches = count_overlapping_matches(&content, &match_text);
-
-            if possible_matches == 0 {
-                failed.push(format!("Edit {}: old_string not found", i + 1));
-                continue;
-            }
-
-            if possible_matches > 1 && !edit.replace_all {
-                failed.push(format!(
-                    "Edit {}: found {} occurrences, use replace_all or be more specific",
-                    i + 1,
-                    possible_matches
-                ));
-                continue;
-            }
-            let occurrences = content.matches(&match_text).count();
+            // The overlapping count only guards the single-occurrence
+            // case. With replace_all the non-overlapping count is the
+            // reported number; without it the guard proves exactly one.
+            // Either way one of the two full-file scans is saved per edit.
+            let occurrences = if edit.replace_all {
+                content.matches(&match_text).count()
+            } else {
+                let possible_matches = count_overlapping_matches(&content, &match_text);
+                if possible_matches == 0 {
+                    failed.push(format!("Edit {}: old_string not found", i + 1));
+                    continue;
+                }
+                if possible_matches > 1 {
+                    failed.push(format!(
+                        "Edit {}: found {} occurrences, use replace_all or be more specific",
+                        i + 1,
+                        possible_matches
+                    ));
+                    continue;
+                }
+                1
+            };
 
             // Apply the edit
             if match_text == edit.new_string {
@@ -212,7 +237,13 @@ impl Tool for MultiEditTool {
                     occurrences
                 ));
             } else {
-                content = content.replacen(&match_text, &replacement, 1);
+                // Splice in place: `replacen` allocated a fresh copy of
+                // the whole file for every edit in the batch, so 100
+                // edits on a 10 MiB file copied ~1 GiB. The working
+                // buffer only moves the tail after the match.
+                if let Some(pos) = content.find(&match_text) {
+                    content.replace_range(pos..pos + match_text.len(), &replacement);
+                }
                 applied.push(format!("Edit {}: replaced 1 occurrence", i + 1));
             }
         }
@@ -259,16 +290,10 @@ impl Tool for MultiEditTool {
             })));
         }
 
-        // Write the result (all edits validated)
-        let latest_content = tokio::fs::read_to_string(&path)
-            .await
-            .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
-        if latest_content != original_content {
-            return Err(anyhow::anyhow!(
-                "File changed while this edit batch was being prepared: {}. Read the latest version and reapply the batch.",
-                params.file_path
-            ));
-        }
+        // Write the result (all edits validated). Concurrent-edit
+        // protection is the snapshot check inside `write_text_atomically`
+        // immediately before the rename; re-reading the whole file here
+        // first was a second, strictly weaker full read.
         write_text_atomically(&path, &original_content, &content)
             .await
             .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;

@@ -191,7 +191,7 @@ fn builds_compaction_prompt_with_summary_and_truncated_tool_result() {
     assert!(prompt.contains("## Previous Summary"));
     assert!(prompt.contains("prior work"));
     assert!(prompt.contains("**User:**"));
-    assert!(prompt.contains(SUMMARY_PROMPT));
+    assert!(prompt.contains("**Evidence ledger:**"));
 }
 
 #[test]
@@ -216,7 +216,7 @@ fn compaction_budget_preserves_objective_and_latest_correction() {
     assert!(prompt.len() <= budget);
     assert!(prompt.contains("ORIGINAL_OBJECTIVE"));
     assert!(prompt.contains("LATEST_CORRECTION"));
-    assert!(prompt.contains(SUMMARY_PROMPT));
+    assert!(prompt.contains("**Evidence ledger:**"));
 }
 
 #[test]
@@ -723,7 +723,7 @@ fn build_compaction_prompt_with_topic_shifts() {
     let prompt = build_compaction_prompt_with_context(&messages, None, 10_000, Some(&shifts), None);
 
     assert!(prompt.contains("Topic Boundaries Detected"));
-    assert!(prompt.contains(TOPIC_AWARE_SUMMARY_PROMPT));
+    assert!(prompt.contains("Evidence ledger lines"));
 }
 
 #[test]
@@ -826,4 +826,176 @@ fn tool_byte_accounting_matches_compact_json_for_large_escaped_inputs() {
     serde_json::to_writer(&mut counter, &input).unwrap();
     assert_eq!(counter.bytes.capacity(), 0);
     assert_eq!(tool_input_bytes(&input), input.to_string().len());
+}
+
+#[test]
+fn generated_summary_is_normalized_deduplicated_and_bounded() {
+    let repeated = "**Persistent objective:** ship it\n\n\n**Persistent objective:** ship it\n\n- changed src/a.rs\n";
+    let normalized = compact_generated_summary(repeated, 200);
+    assert_eq!(normalized.matches("Persistent objective").count(), 1);
+    assert!(!normalized.contains("\n\n\n"));
+    assert!(normalized.len() <= 200);
+
+    let mut text = String::from("FIRST_OBJECTIVE\n");
+    text.push_str(
+        &(0..200)
+            .map(|i| format!("- detail line {i}: {}", "x".repeat(40)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    text.push_str("\nLAST_NEXT_ACTION");
+    let bounded = compact_generated_summary(&text, 400);
+    assert!(bounded.len() <= 400, "bounded len {}", bounded.len());
+    assert!(bounded.contains("FIRST_OBJECTIVE"));
+    assert!(bounded.contains("LAST_NEXT_ACTION"));
+    assert!(bounded.contains("summary middle omitted"));
+    assert!(bounded.is_char_boundary(bounded.len()));
+
+    let tiny = compact_generated_summary(&text, 12);
+    assert!(tiny.len() <= 12);
+    assert!(tiny.is_char_boundary(tiny.len()));
+    assert_eq!(compact_generated_summary(&text, 0), "");
+}
+
+#[test]
+fn generated_summary_cap_scales_with_context_window() {
+    assert_eq!(summary_char_limit(0), SUMMARY_MIN_CHARS);
+    assert!(summary_char_limit(8_000) <= SUMMARY_MAX_CHARS);
+    assert_eq!(summary_char_limit(200_000), SUMMARY_MAX_CHARS);
+    assert_eq!(summary_char_limit(1_000_000), SUMMARY_MAX_CHARS);
+    assert!(SUMMARY_PROMPT.contains("Hard limit: {summary_char_budget} characters"));
+    assert!(TOPIC_AWARE_SUMMARY_PROMPT.contains("Hard limit: {summary_char_budget} characters"));
+}
+
+#[test]
+fn emergency_summary_stays_compact_for_large_context_windows() {
+    let mut messages = Vec::new();
+    for i in 0..30 {
+        messages.push(Message::user(&format!(
+            "Constraint {i} {}",
+            "y".repeat(400)
+        )));
+    }
+    messages.push(Message::user("LATEST_CORRECTION"));
+
+    let mut previous = String::from("ORIGINAL_OBJECTIVE\n");
+    for i in 0..200 {
+        previous.push_str(&format!("old line {i} {}\n", "z".repeat(200)));
+    }
+    let summary = build_emergency_summary_text(Some(&previous), 80, 205_000, 200_000, &messages);
+    assert!(summary.len() <= 4096, "summary len {}", summary.len());
+    assert!(summary.contains("ORIGINAL_OBJECTIVE"));
+    assert!(summary.contains("LATEST_CORRECTION"));
+    assert!(summary.contains("80 messages were dropped"));
+}
+
+#[test]
+fn summary_prompt_demands_structured_evidence_and_protects_blocked() {
+    for prompt in [SUMMARY_PROMPT, TOPIC_AWARE_SUMMARY_PROMPT] {
+        assert!(prompt.contains("reopen:"), "{prompt}");
+        assert!(prompt.contains("CONFIRMED"), "{prompt}");
+        assert!(prompt.contains("CANDIDATE"), "{prompt}");
+        assert!(prompt.contains("[hunt-state-pin]"), "{prompt}");
+        assert!(prompt.contains("never"), "{prompt}");
+    }
+    assert!(
+        SUMMARY_PROMPT
+            .contains("surface-or-endpoint | attempt | result (status/evidence) | reopen:")
+    );
+    assert!(SUMMARY_PROMPT.contains("item | blocker | reopen:"));
+    let filled = summary_prompt_with_budget(SUMMARY_PROMPT, 12_345);
+    assert!(filled.contains("Hard limit: 12345 characters"));
+    assert!(!filled.contains("{summary_char_budget}"));
+}
+
+#[test]
+fn summary_budget_scales_with_compacted_size_and_always_shrinks() {
+    // Ordinary compaction keeps the base cap.
+    assert_eq!(summary_char_limit_for(200_000, 10_000), SUMMARY_MAX_CHARS);
+    // A ~231k-token fold (~924k chars) earns the hard evidence ceiling,
+    // still a >98% reduction.
+    let large = summary_char_limit_for(200_000, 924_000);
+    assert_eq!(large, SUMMARY_HARD_MAX_CHARS);
+    assert!(large * 50 < 924_000);
+    // Mid-size folds scale at the retention divisor.
+    assert_eq!(summary_char_limit_for(200_000, 100_000), 4_000);
+    // Small windows cap by window share, and the summary never exceeds a
+    // quarter of what it replaces.
+    assert!(summary_char_limit_for(32_000, 924_000) <= 32_000 * CHARS_PER_TOKEN / 20);
+    assert!(summary_char_limit_for(200_000, 4_000) <= 1_000);
+    assert_eq!(summary_char_limit_for(0, 0), SUMMARY_MIN_CHARS);
+}
+
+#[test]
+fn truncation_protects_evidence_blocked_and_findings_lines() {
+    let mut text = String::from("**Persistent objective:** keep hunting\n");
+    for i in 0..120 {
+        text.push_str(&format!("- prose detail {i}: {}\n", "x".repeat(50)));
+    }
+    text.push_str("**Evidence ledger:**\n");
+    text.push_str("- /api/items | GET id=1 as other user | 403 denied | reopen: never\n");
+    text.push_str("**Findings:**\n");
+    text.push_str("- F-1 CONFIRMED stored issue, evidence in report\n");
+    text.push_str("**Blocked:**\n");
+    text.push_str("- admin surface | no test account | reopen: account issued\n");
+    for i in 0..120 {
+        text.push_str(&format!("- trailing prose {i}: {}\n", "y".repeat(50)));
+    }
+    text.push_str("**Active tasks:** next step here");
+    let bounded = compact_generated_summary(&text, 1_200);
+    assert!(bounded.len() <= 1_200, "len {}", bounded.len());
+    assert!(bounded.contains("/api/items | GET id=1"), "{bounded}");
+    assert!(bounded.contains("F-1 CONFIRMED"), "{bounded}");
+    assert!(bounded.contains("reopen: account issued"), "{bounded}");
+    assert!(bounded.contains("Persistent objective"), "{bounded}");
+}
+
+#[test]
+fn emergency_summary_carries_blocked_and_finding_lines_verbatim() {
+    let messages = vec![
+        Message::user("hunt the thing"),
+        Message::tool_result(
+            "call-1",
+            "noise\n- admin | no account | reopen: account issued\nmore noise",
+            false,
+        ),
+        Message::assistant_text("F-2 CANDIDATE issue on /api/items, needs proof"),
+    ];
+    let summary = build_emergency_summary_text(None, 3, 50_000, 200_000, &messages);
+    assert!(summary.contains("reopen: account issued"), "{summary}");
+    assert!(summary.contains("F-2 CANDIDATE"), "{summary}");
+    assert!(summary.len() <= 4_096);
+}
+
+#[test]
+fn content_char_count_charges_nothing_for_history_only_reasoning() {
+    // ReasoningTrace is preserved for transcript recall but never replayed
+    // to a provider, so it must not inflate the prompt-size estimate.
+    // Native replay reasoning stays counted.
+    let trace = [ContentBlock::ReasoningTrace {
+        text: "x".repeat(10_000),
+    }];
+    assert_eq!(content_char_count(&trace), 0);
+
+    let native = [ContentBlock::Reasoning {
+        text: "x".repeat(10_000),
+    }];
+    assert_eq!(content_char_count(&native), 10_000);
+
+    let signed = [ContentBlock::AnthropicThinking {
+        thinking: "x".repeat(100),
+        signature: "s".repeat(20),
+    }];
+    assert_eq!(content_char_count(&signed), 120);
+
+    let mixed = [
+        ContentBlock::Text {
+            text: "hello".to_string(),
+            cache_control: None,
+        },
+        ContentBlock::ReasoningTrace {
+            text: "y".repeat(5_000),
+        },
+    ];
+    assert_eq!(content_char_count(&mixed), 5);
 }

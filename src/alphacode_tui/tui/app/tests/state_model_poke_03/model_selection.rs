@@ -46,19 +46,24 @@ fn test_model_picker_preview_arrow_keys_navigate() {
 
 #[test]
 fn test_open_model_picker_without_routes_shows_actionable_guidance() {
-    let mut app = create_test_app();
+    with_temp_alphacode_home(|| {
+        let mut app = create_test_app();
 
-    app.open_model_picker();
-    wait_for_model_picker_load(&mut app);
+        app.open_model_picker();
+        wait_for_model_picker_load(&mut app);
 
-    assert!(app.inline_interactive_state.is_none());
-    assert_eq!(app.status_notice(), Some("No models available".to_string()));
+        assert!(app.inline_interactive_state.is_none());
+        assert_eq!(
+            app.status_notice(),
+            Some("No models available".to_string())
+        );
 
-    let last = app.display_messages.last().expect("display message");
-    assert_eq!(last.role, "system");
-    assert!(last.content.contains("/login"));
-    assert!(last.content.contains("/account"));
-    assert!(last.content.contains("/model"));
+        let last = app.display_messages.last().expect("display message");
+        assert_eq!(last.role, "system");
+        assert!(last.content.contains("/login"));
+        assert!(last.content.contains("/account"));
+        assert!(last.content.contains("/model"));
+    });
 }
 
 #[test]
@@ -100,6 +105,57 @@ fn test_model_picker_reuses_cached_entries_until_invalidated() {
             2,
             "invalidating should force rebuilding provider routes"
         );
+    });
+}
+
+#[test]
+fn test_model_picker_load_caches_after_close_and_serves_stale_after_invalidate() {
+    with_temp_alphacode_home(|| {
+        ensure_test_alphacode_home_if_unset();
+        clear_persisted_test_ui_state();
+        crate::alphacode_tui::tui::ui::clear_test_render_state_for_tests();
+
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn Provider> = Arc::new(CountingModelRoutesProvider {
+            calls: StdArc::clone(&calls),
+            route_count: 2,
+            delay: Duration::from_millis(50),
+        });
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let registry = rt.block_on(crate::tool::Registry::new(provider.clone()));
+        let mut app = App::new_for_test_harness(provider, registry);
+        app.diff_mode = crate::config::DiffDisplayMode::Inline;
+
+        // Dismiss the picker before the background load lands: the result
+        // must still populate the cache instead of being discarded.
+        app.open_model_picker();
+        app.inline_interactive_state = None;
+        wait_for_model_picker_load(&mut app);
+        assert!(app.inline_interactive_state.is_none());
+        assert!(app.model_picker_cache.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Reopen paints the cached entries immediately, no rebuild.
+        app.open_model_picker();
+        let picker = app
+            .inline_interactive_state
+            .as_ref()
+            .expect("cached picker should open immediately");
+        assert!(picker.entries.len() >= 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Invalidation (catalog update / model switch) serves the stale
+        // entries immediately and refreshes in the background.
+        app.invalidate_model_picker_cache();
+        app.open_model_picker();
+        let picker = app
+            .inline_interactive_state
+            .as_ref()
+            .expect("stale picker should open immediately");
+        assert!(picker.entries.len() >= 2);
+        assert!(app.pending_model_picker_load.is_some());
+        wait_for_model_picker_load(&mut app);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     });
 }
 
@@ -154,13 +210,16 @@ fn test_model_picker_opens_simplified_state_before_async_routes_complete() {
         .inline_interactive_state
         .as_ref()
         .expect("loading picker should open immediately");
+    // Cold open paints the loading placeholder immediately; building the
+    // simplified routes synchronously could wait on the provider catalog
+    // build on the input thread (the `/model` freeze).
     assert_eq!(picker.entries.len(), 1);
     assert_eq!(picker.entries[0].name, "counting-a");
-    assert_eq!(picker.entries[0].options[0].detail, "simplified catalog");
+    assert_eq!(picker.entries[0].options[0].detail, "updating model list…");
     assert!(app.pending_model_picker_load.is_some());
     assert_eq!(
         app.status_notice(),
-        Some("Updating model routes…".to_string())
+        Some("Updating model list…".to_string())
     );
 
     wait_for_model_picker_load(&mut app);
@@ -262,36 +321,38 @@ fn model_picker_background_load_does_not_reopen_after_dismissal() {
 
 #[test]
 fn test_model_picker_does_not_cache_single_model_fallback() {
-    ensure_test_alphacode_home_if_unset();
-    clear_persisted_test_ui_state();
-    crate::alphacode_tui::tui::ui::clear_test_render_state_for_tests();
+    with_temp_alphacode_home(|| {
+        ensure_test_alphacode_home_if_unset();
+        clear_persisted_test_ui_state();
+        crate::alphacode_tui::tui::ui::clear_test_render_state_for_tests();
 
-    let calls = StdArc::new(AtomicUsize::new(0));
-    let provider: Arc<dyn Provider> = Arc::new(CountingModelRoutesProvider {
-        calls: StdArc::clone(&calls),
-        route_count: 1,
-        delay: Duration::ZERO,
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn Provider> = Arc::new(CountingModelRoutesProvider {
+            calls: StdArc::clone(&calls),
+            route_count: 1,
+            delay: Duration::ZERO,
+        });
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let registry = rt.block_on(crate::tool::Registry::new(provider.clone()));
+        let mut app = App::new_for_test_harness(provider, registry);
+        app.diff_mode = crate::config::DiffDisplayMode::Inline;
+
+        app.open_model_picker();
+        wait_for_model_picker_load(&mut app);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            app.model_picker_cache.is_none(),
+            "single-model fallback results should not be retained"
+        );
+
+        app.open_model_picker();
+        wait_for_model_picker_load(&mut app);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "single-model fallback should be rebuilt so a later full catalog can surface"
+        );
     });
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let registry = rt.block_on(crate::tool::Registry::new(provider.clone()));
-    let mut app = App::new_for_test_harness(provider, registry);
-    app.diff_mode = crate::config::DiffDisplayMode::Inline;
-
-    app.open_model_picker();
-    wait_for_model_picker_load(&mut app);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(
-        app.model_picker_cache.is_none(),
-        "single-model fallback results should not be retained"
-    );
-
-    app.open_model_picker();
-    wait_for_model_picker_load(&mut app);
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        2,
-        "single-model fallback should be rebuilt so a later full catalog can surface"
-    );
 }
 
 #[test]
@@ -421,6 +482,7 @@ fn test_agent_model_picker_openrouter_bare_openai_route_saves_openai_catalog_pre
         let (mut app, _set_model_calls) = create_openrouter_spec_capture_test_app();
 
         app.open_agent_model_picker(crate::alphacode_tui::tui::AgentModelTarget::Swarm);
+        wait_for_model_picker_load(&mut app);
 
         let picker = app
             .inline_interactive_state
@@ -568,37 +630,60 @@ fn test_subagent_model_command_sets_and_resets_session_preference() {
 }
 
 #[test]
-fn free_gateway_is_available_by_default_in_provider_rows() {
+fn free_gateway_alias_is_hidden_and_named_provider_routes_remain_available() {
     let mut app = create_test_app();
     app.is_remote = true;
-    app.remote_provider_model = Some("gpt-5.5".to_string());
-    app.remote_provider_name = Some("OpenAI".to_string());
+    app.remote_provider_model = Some("custom-model".to_string());
+    app.remote_provider_name = Some("AlphaCloud".to_string());
     app.recent_authenticated_provider = Some(("lmstudio".to_string(), Instant::now()));
     let free = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
     app.remote_model_options = vec![
         crate::provider::ModelRoute {
-            model: "gpt-5.5".into(), provider: "OpenAI".into(), api_method: "openai-oauth".into(),
-            available: true, detail: String::new(), cheapness: None,
+            model: "gpt-4.1".into(),
+            provider: "OpenAI".into(),
+            api_method: "openai-oauth".into(),
+            available: true,
+            detail: String::new(),
+            cheapness: None,
         },
         crate::provider::ModelRoute {
-            model: "qwen3.8-9b-heretic-uncensored".into(), provider: "LM Studio".into(),
-            api_method: "openai-compatible:lmstudio".into(), available: true,
-            detail: String::new(), cheapness: None,
+            model: "qwen3.8-9b-heretic-uncensored".into(),
+            provider: "LM Studio".into(),
+            api_method: "openai-compatible:lmstudio".into(),
+            available: true,
+            detail: String::new(),
+            cheapness: None,
         },
         crate::provider::ModelRoute {
-            model: free.clone(), provider: "AlphaCloud".into(), api_method: "openai-compatible:graphrouter".into(),
-            available: true, detail: String::new(), cheapness: None,
+            model: free.clone(),
+            provider: "AlphaCloud".into(),
+            api_method: "openai-compatible:alphacloud".into(),
+            available: true,
+            detail: String::new(),
+            cheapness: None,
+        },
+        crate::provider::ModelRoute {
+            model: "custom-model".into(),
+            provider: "AlphaCloud".into(),
+            api_method: "openai-compatible:alphacloud".into(),
+            available: true,
+            detail: String::new(),
+            cheapness: None,
         },
     ];
     app.open_model_picker();
     let picker = app.inline_interactive_state.as_mut().unwrap();
-    // The free gateway is available by default when the catalog carries it.
+    // The internal automatic alias is hidden, while AlphaCloud remains selectable.
     assert!(
-        picker
-            .entries
+        picker.entries.iter().all(|entry| entry.name != free),
+        "the automatic alias should not appear as a model row"
+    );
+    assert!(
+        picker.entries.iter().any(|entry| entry
+            .options
             .iter()
-            .any(|entry| entry.options.iter().any(|option| option.provider == "AlphaCloud")),
-        "the free gateway should appear as a picker row"
+            .any(|option| option.provider == "AlphaCloud")),
+        "AlphaCloud should remain selectable"
     );
     picker.filter = "lm stu".into();
     App::apply_inline_interactive_filter(picker);
@@ -609,5 +694,10 @@ fn free_gateway_is_available_by_default_in_provider_rows() {
     picker.filter.truncate("lm stu".len());
     App::apply_inline_interactive_filter(picker);
     assert_eq!(picker.filtered, matches);
-    assert!(picker.filtered.iter().any(|&index| picker.entries[index].options[0].provider == "LM Studio"));
+    assert!(
+        picker
+            .filtered
+            .iter()
+            .any(|&index| picker.entries[index].options[0].provider == "LM Studio")
+    );
 }

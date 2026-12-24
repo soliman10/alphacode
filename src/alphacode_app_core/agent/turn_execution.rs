@@ -9,6 +9,11 @@ const HOSTED_ADAPTIVE_CONTEXT_LIMIT: usize = 8_192;
 /// turns of the session.
 const MAX_TODO_STATE_HISTORY: usize = 256;
 
+pub(super) struct CompactToolSnapshot {
+    definitions: Vec<ToolDefinition>,
+    token_estimates: Vec<usize>,
+}
+
 fn strip_schema_annotations(schema: &mut serde_json::Value) {
     match schema {
         serde_json::Value::Object(object) => {
@@ -58,21 +63,36 @@ fn strip_schema_annotations(schema: &mut serde_json::Value) {
     }
 }
 
-fn compact_tool_definition(tool: &ToolDefinition) -> ToolDefinition {
-    let mut compact = tool.clone();
-    let description = compact.description.trim().to_string();
-    let first_paragraph = description.split("\n\n").next().unwrap_or(&description);
+pub(super) fn compact_tool_definition(tool: &ToolDefinition) -> ToolDefinition {
+    let description = tool.description.trim();
+    let first_paragraph = description.split("\n\n").next().unwrap_or(description);
     let mut end = first_paragraph.len().min(480);
     while !first_paragraph.is_char_boundary(end) {
         end -= 1;
     }
     let truncated = end < first_paragraph.len();
-    compact.description = first_paragraph[..end].trim().to_string();
+    let mut compact = ToolDefinition {
+        name: tool.name.clone(),
+        description: first_paragraph[..end].trim().to_string(),
+        input_schema: tool.input_schema.clone(),
+    };
     if truncated {
         compact.description.push('…');
     }
     strip_schema_annotations(&mut compact.input_schema);
     compact
+}
+
+fn compact_tool_snapshot(tools: &[ToolDefinition]) -> CompactToolSnapshot {
+    let definitions: Vec<_> = tools.iter().map(compact_tool_definition).collect();
+    let token_estimates = definitions
+        .iter()
+        .map(ToolDefinition::prompt_token_estimate)
+        .collect();
+    CompactToolSnapshot {
+        definitions,
+        token_estimates,
+    }
 }
 
 fn tool_terms(text: &str) -> std::collections::HashSet<String> {
@@ -147,22 +167,26 @@ fn tool_terms(text: &str) -> std::collections::HashSet<String> {
 
 fn local_tool_relevance(
     tool: &ToolDefinition,
-    query: &str,
+    query_lower: &str,
     terms: &std::collections::HashSet<String>,
 ) -> i32 {
-    let name = tool.name.to_ascii_lowercase();
-    let description = tool.description.to_ascii_lowercase();
     let mut score = 0;
-    if query.to_ascii_lowercase().contains(&name) {
+    let name_matches_query = if tool.name.is_ascii() {
+        ascii_contains_ignore_case(query_lower, &tool.name)
+    } else {
+        query_lower.contains(&tool.name.to_ascii_lowercase())
+    };
+    if name_matches_query {
         score += 100;
     }
     for term in terms {
-        if name
+        if tool
+            .name
             .split(|character: char| !character.is_ascii_alphanumeric())
-            .any(|part| part == term)
+            .any(|part| part.eq_ignore_ascii_case(term))
         {
             score += 12;
-        } else if description.contains(term) {
+        } else if ascii_contains_ignore_case(&tool.description, term) {
             score += 3;
         }
     }
@@ -185,8 +209,49 @@ fn local_tool_relevance(
     score
 }
 
+/// Search for an ASCII token without allocating a lowercase copy of a long
+/// description. ASCII-insensitive comparison preserves the old
+/// `to_ascii_lowercase().contains()` behavior for the ASCII terms we extract.
+fn ascii_contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let haystack = haystack.as_bytes();
+    let first = needle[0].to_ascii_lowercase();
+    let alternate = needle[0].to_ascii_uppercase();
+    let mut offset = 0usize;
+    while offset + needle.len() <= haystack.len() {
+        let Some(relative) = memchr::memchr2(first, alternate, &haystack[offset..]) else {
+            return false;
+        };
+        let start = offset + relative;
+        if start + needle.len() <= haystack.len()
+            && haystack[start..start + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+#[cfg(test)]
 pub(super) fn context_adaptive_tools(
     tools: &[ToolDefinition],
+    query: &str,
+    context_window: usize,
+) -> Vec<ToolDefinition> {
+    if crate::prompt::looks_like_trivial_chat(query) {
+        return Vec::new();
+    }
+    let compact_tools = compact_tool_snapshot(tools);
+    context_adaptive_tools_from_compact(tools, &compact_tools, query, context_window)
+}
+
+fn context_adaptive_tools_from_compact(
+    tools: &[ToolDefinition],
+    compact_tools: &CompactToolSnapshot,
     query: &str,
     context_window: usize,
 ) -> Vec<ToolDefinition> {
@@ -198,19 +263,19 @@ pub(super) fn context_adaptive_tools(
     // compact system prompt, recent conversation and a bounded completion.
     let budget = (context_window / 4).clamp(512, 8_192);
     let terms = tool_terms(query);
-    let mut candidates: Vec<(i32, usize, &ToolDefinition, ToolDefinition)> = tools
+    let query_lower = query.to_ascii_lowercase();
+    let mut candidates: Vec<(i32, usize, &ToolDefinition, &ToolDefinition)> = tools
         .iter()
-        .map(|tool| {
-            let compact = compact_tool_definition(tool);
-            let cost = compact.prompt_token_estimate();
-            (
-                local_tool_relevance(tool, query, &terms),
-                cost,
-                tool,
-                compact,
-            )
+        .zip(&compact_tools.definitions)
+        .enumerate()
+        .filter_map(|(index, (tool, compact))| {
+            let score = local_tool_relevance(tool, &query_lower, &terms);
+            if score <= 0 {
+                return None;
+            }
+            let cost = compact_tools.token_estimates[index];
+            Some((score, cost, tool, compact))
         })
-        .filter(|(score, _, _, _)| *score > 0)
         .collect();
     candidates.sort_by(|left, right| {
         right
@@ -220,14 +285,14 @@ pub(super) fn context_adaptive_tools(
             .then_with(|| left.2.name.cmp(&right.2.name))
     });
 
-    let mut selected = Vec::new();
+    let mut selected = Vec::with_capacity(16);
     let mut used_tokens = 0usize;
     for (_, cost, _, compact) in candidates {
         if selected.len() >= 16 || used_tokens.saturating_add(cost) > budget {
             continue;
         }
         used_tokens += cost;
-        selected.push(compact);
+        selected.push(compact.clone());
     }
 
     // Keep at least one useful tool available for non-trivial work, even when
@@ -235,19 +300,39 @@ pub(super) fn context_adaptive_tools(
     if selected.is_empty()
         && let Some((_, _, cheapest)) = tools
             .iter()
-            .map(|tool| {
-                let compact = compact_tool_definition(tool);
-                (compact.prompt_token_estimate(), tool.name.as_str(), compact)
+            .zip(&compact_tools.definitions)
+            .enumerate()
+            .map(|(index, (tool, compact))| {
+                (
+                    compact_tools.token_estimates[index],
+                    tool.name.as_str(),
+                    compact,
+                )
             })
             .min_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)))
     {
-        selected.push(cheapest);
+        selected.push(cheapest.clone());
     }
     selected.sort_by(|left, right| left.name.cmp(&right.name));
     selected
 }
 
-/// Copy the shared tool definitions only if this session can no longer use one.
+/// Canonical advertised-tool order: by name. The locked snapshot and any
+/// same-request inclusions (hunt/browser/desktop/swarm schemas appended by
+/// capability awareness) must serialize in the same order for the same set,
+/// or the provider prompt-cache prefix breaks between turns that differ
+/// only in which path surfaced a tool.
+pub(super) fn sort_tool_definitions(tools: &mut [ToolDefinition]) {
+    tools.sort_by(|left, right| left.name.cmp(&right.name));
+}
+
+fn tool_definitions_are_sorted(tools: &[ToolDefinition]) -> bool {
+    tools.windows(2).all(|pair| pair[0].name <= pair[1].name)
+}
+
+/// Copy the shared tool definitions only if this session can no longer use
+/// one, and canonicalize the final order after all same-request inclusions.
+/// `available_names` must stay sorted: availability is a binary search.
 pub(super) fn retain_available_tool_definitions(
     tools: &mut Arc<Vec<ToolDefinition>>,
     available_names: &[String],
@@ -256,25 +341,156 @@ pub(super) fn retain_available_tool_definitions(
     if !tools.iter().all(is_available) {
         Arc::make_mut(tools).retain(is_available);
     }
+    if !tool_definitions_are_sorted(tools) {
+        sort_tool_definitions(Arc::make_mut(tools).as_mut_slice());
+    }
+}
+
+/// Whether this turn is a trivial greeting with no tool continuation
+/// pending: the latest user text is a single trivial-chat part (the same
+/// condition that selects the Minimal prompt tier) and no tool use/result
+/// follows it. Such a turn advertises zero tools and skips the capability
+/// brief; selection is per-turn, so a follow-up real request naturally
+/// restores the full set and the locked snapshot is never poisoned with
+/// an empty list.
+pub(super) fn trivial_chat_without_tool_continuation(messages: &[StoredMessage]) -> bool {
+    for (index, stored) in messages.iter().enumerate().rev() {
+        if stored.role != Role::User {
+            continue;
+        }
+        let mut parts = stored.content.iter().filter_map(|block| match block {
+            ContentBlock::Text { text, .. } if !text.is_empty() => Some(text.as_str()),
+            _ => None,
+        });
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        if parts.next().is_some() || !crate::prompt::looks_like_trivial_chat(first) {
+            return false;
+        }
+        // A tool use/result at or after the greeting means work is being
+        // continued, not greeted; keep the tools for that request.
+        return !messages[index..].iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
+                )
+            })
+        });
+    }
+    false
+}
+
+/// Watermark over `observed_node_stack`, which rescans the last 24
+/// messages. Between iterations the history only grows, and a pair that
+/// was inside the previous 24-message window and is still inside the new
+/// one was already checked — so new evidence can only arrive via a tool
+/// result appended since the last check, paired with an `httpflow` /
+/// `ctf_web_recon` call we have seen. Track those call ids and only run
+/// the full scan when an appended result could match one; the full scan
+/// still decides (window, error and size rules unchanged), so the result
+/// is identical. Callers reset on compaction, which rewrites history.
+#[derive(Default)]
+pub(super) struct ObservedNodeStackScan {
+    scanned_len: usize,
+    primed: bool,
+    pending_call_ids: HashSet<String>,
+}
+
+impl ObservedNodeStackScan {
+    pub(super) fn reset(&mut self) {
+        self.scanned_len = 0;
+        self.primed = false;
+        self.pending_call_ids.clear();
+    }
+
+    pub(super) fn check(&mut self, messages: &[StoredMessage]) -> bool {
+        if !self.primed || messages.len() < self.scanned_len {
+            // First check (or history shrank): full scan, then remember
+            // the probe calls inside its window that a later result
+            // could still pair with.
+            let observed = super::prompting::observed_node_stack(messages);
+            self.pending_call_ids.clear();
+            for message in &messages[messages.len().saturating_sub(24)..] {
+                self.record_probe_calls(message);
+            }
+            self.scanned_len = messages.len();
+            self.primed = true;
+            return observed;
+        }
+        let mut appended_result_may_match = false;
+        for message in &messages[self.scanned_len..] {
+            for block in &message.content {
+                match block {
+                    ContentBlock::ToolUse { id, name, .. }
+                        if matches!(name.as_str(), "httpflow" | "ctf_web_recon") =>
+                    {
+                        self.pending_call_ids.insert(id.clone());
+                    }
+                    ContentBlock::ToolResult { tool_use_id, .. }
+                        if self.pending_call_ids.contains(tool_use_id) =>
+                    {
+                        appended_result_may_match = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.scanned_len = messages.len();
+        appended_result_may_match && super::prompting::observed_node_stack(messages)
+    }
+
+    fn record_probe_calls(&mut self, message: &StoredMessage) {
+        for block in &message.content {
+            if let ContentBlock::ToolUse { id, name, .. } = block
+                && matches!(name.as_str(), "httpflow" | "ctf_web_recon")
+            {
+                self.pending_call_ids.insert(id.clone());
+            }
+        }
+    }
 }
 
 /// Keep the discovery entry point and explicitly promoted tools available to
 /// local models even when relevance scoring would otherwise drop them.
+#[cfg(test)]
 pub(super) fn context_adaptive_tools_with_promotions(
     tools: &[ToolDefinition],
     query: &str,
     context_window: usize,
     promoted: &std::collections::HashSet<String>,
 ) -> Vec<ToolDefinition> {
-    let mut selected = context_adaptive_tools(tools, query, context_window);
+    if crate::prompt::looks_like_trivial_chat(query) {
+        return Vec::new();
+    }
+    let compact_tools = compact_tool_snapshot(tools);
+    context_adaptive_tools_with_compact_promotions(
+        tools,
+        &compact_tools,
+        query,
+        context_window,
+        promoted,
+    )
+}
+
+pub(super) fn context_adaptive_tools_with_compact_promotions(
+    tools: &[ToolDefinition],
+    compact_tools: &CompactToolSnapshot,
+    query: &str,
+    context_window: usize,
+    promoted: &std::collections::HashSet<String>,
+) -> Vec<ToolDefinition> {
+    let mut selected =
+        context_adaptive_tools_from_compact(tools, compact_tools, query, context_window);
     if crate::prompt::looks_like_trivial_chat(query) {
         return selected;
     }
-    for tool in tools {
+    for (tool, compact) in tools.iter().zip(&compact_tools.definitions) {
         if (tool.name == "tool_help" || promoted.contains(&tool.name))
             && !selected.iter().any(|existing| existing.name == tool.name)
         {
-            selected.push(compact_tool_definition(tool));
+            selected.push(compact.clone());
         }
     }
     selected.sort_by(|a, b| a.name.cmp(&b.name));
@@ -282,6 +498,20 @@ pub(super) fn context_adaptive_tools_with_promotions(
 }
 
 impl Agent {
+    pub(super) fn compacted_tool_definitions(
+        &mut self,
+        tools: &Arc<Vec<ToolDefinition>>,
+    ) -> Arc<CompactToolSnapshot> {
+        if let Some((source, compact)) = &self.compact_tool_cache
+            && Arc::ptr_eq(source, tools)
+        {
+            return Arc::clone(compact);
+        }
+        let compact = Arc::new(compact_tool_snapshot(tools));
+        self.compact_tool_cache = Some((Arc::clone(tools), Arc::clone(&compact)));
+        compact
+    }
+
     pub(super) fn uses_compact_context(&self) -> bool {
         let limit = if self.provider.is_local_endpoint() {
             LOCAL_ADAPTIVE_CONTEXT_LIMIT
@@ -909,6 +1139,10 @@ impl Agent {
             )
             .await;
         Self::apply_selfdev_tool_surface(&mut tools, self.session.is_canary);
+        // Lock the snapshot in canonical order so it serializes identically
+        // to a same-request inclusion of the same set (see
+        // `retain_available_tool_definitions`).
+        sort_tool_definitions(&mut tools);
         tools
     }
 
@@ -1012,6 +1246,9 @@ impl Agent {
         output: crate::tool::ToolOutput,
         duration_ms: u64,
     ) -> Result<()> {
+        // Same history cap as executed tool results: a manually inserted
+        // result is re-sent every turn exactly like a recorded one.
+        let output = cap_tool_output_for_history("manual", output);
         let blocks = tool_output_to_content_blocks(tool_call_id, output);
         self.add_message_with_duration(Role::User, blocks, Some(duration_ms));
         self.session.save()?;
@@ -1028,7 +1265,7 @@ impl Agent {
             Role::User,
             vec![ContentBlock::ToolResult {
                 tool_use_id: tool_call_id,
-                content: error,
+                content: cap_tool_content_for_history("manual", error),
                 is_error: Some(true),
             }],
             Some(duration_ms),
@@ -1358,19 +1595,23 @@ impl Agent {
             return 0;
         }
 
-        logging::info(&format!(
-            "Extracting memories from {} messages",
-            self.session.messages.len()
-        ));
+        if logging::logging_enabled() {
+            logging::info(&format!(
+                "Extracting memories from {} messages",
+                self.session.messages.len()
+            ));
+        }
 
         // Build transcript
-        let mut transcript = String::new();
+        let mut transcript = String::with_capacity(self.session.messages.len().saturating_mul(64));
         for msg in &self.session.messages {
             let role = match msg.role {
                 Role::User => "User",
                 Role::Assistant => "Assistant",
             };
-            transcript.push_str(&format!("**{}:**\n", role));
+            transcript.push_str("**");
+            transcript.push_str(role);
+            transcript.push_str("**:\n");
             for block in &msg.content {
                 match block {
                     ContentBlock::Text { text, .. } => {
@@ -1378,15 +1619,19 @@ impl Agent {
                         transcript.push('\n');
                     }
                     ContentBlock::ToolUse { name, .. } => {
-                        transcript.push_str(&format!("[Used tool: {}]\n", name));
+                        transcript.push_str("[Used tool: ");
+                        transcript.push_str(name);
+                        transcript.push_str("]\n");
                     }
                     ContentBlock::ToolResult { content, .. } => {
-                        let preview = if content.len() > 200 {
-                            format!("{}...", crate::util::truncate_str(content, 200))
+                        transcript.push_str("[Result: ");
+                        if content.len() > 200 {
+                            transcript.push_str(crate::util::truncate_str(content, 200));
+                            transcript.push_str("...");
                         } else {
-                            content.clone()
-                        };
-                        transcript.push_str(&format!("[Result: {}]\n", preview));
+                            transcript.push_str(content);
+                        }
+                        transcript.push_str("]\n");
                     }
                     ContentBlock::Reasoning { .. }
                     | ContentBlock::ReasoningTrace { .. }
@@ -1449,6 +1694,170 @@ impl Agent {
                 0
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod token_efficiency_tests {
+    use super::*;
+
+    fn definition(name: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.to_string(),
+            description: String::new(),
+            input_schema: serde_json::json!({"type": "object"}),
+        }
+    }
+
+    fn stored(role: Role, content: Vec<ContentBlock>) -> StoredMessage {
+        StoredMessage {
+            id: "m".to_string(),
+            role,
+            content,
+            display_role: None,
+            timestamp: None,
+            tool_duration_ms: None,
+            token_usage: None,
+        }
+    }
+
+    fn text(role: Role, text: &str) -> StoredMessage {
+        stored(
+            role,
+            vec![ContentBlock::Text {
+                text: text.to_string(),
+                cache_control: None,
+            }],
+        )
+    }
+
+    /// The same set must serialize in the same order whether it arrived as
+    /// a locked snapshot or via same-request appends, and unavailable
+    /// tools must still be retained out via the sorted-names search.
+    #[test]
+    fn retain_available_canonicalizes_tool_order() {
+        let available: Vec<String> = ["browser", "httpflow", "jwt", "read"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let mut locked = Arc::new(vec![
+            definition("read"),
+            definition("browser"),
+            definition("jwt"),
+        ]);
+        let mut appended = Arc::new(vec![
+            definition("jwt"),
+            definition("read"),
+            definition("gone"),
+            definition("browser"),
+        ]);
+        retain_available_tool_definitions(&mut locked, &available);
+        retain_available_tool_definitions(&mut appended, &available);
+        let names = |tools: &[ToolDefinition]| {
+            tools
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&locked), ["browser", "jwt", "read"]);
+        assert_eq!(names(&locked), names(&appended));
+    }
+
+    #[test]
+    fn trivial_chat_requires_greeting_without_tool_continuation() {
+        assert!(trivial_chat_without_tool_continuation(&[text(
+            Role::User,
+            "hello"
+        )]));
+        assert!(!trivial_chat_without_tool_continuation(&[text(
+            Role::User,
+            "fix the bug"
+        )]));
+        // A greeting after earlier work is still a greeting turn.
+        assert!(trivial_chat_without_tool_continuation(&[
+            text(Role::User, "fix the bug"),
+            text(Role::Assistant, "done"),
+            text(Role::User, "hi"),
+        ]));
+        // A tool result after the greeting means a continuation is pending.
+        assert!(!trivial_chat_without_tool_continuation(&[
+            text(Role::User, "hi"),
+            stored(
+                Role::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: "1".to_string(),
+                    name: "read".to_string(),
+                    input: serde_json::json!({}),
+                    thought_signature: None,
+                }],
+            ),
+            stored(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: "1".to_string(),
+                    content: "ok".to_string(),
+                    is_error: None,
+                }],
+            ),
+        ]));
+    }
+
+    /// The watermark must agree with the full last-24 scan at every step,
+    /// including a probe call recorded before the result arrives and a
+    /// history shrink (compaction) forcing a re-prime.
+    #[test]
+    fn node_stack_watermark_matches_full_scan() {
+        let probe_use = |id: &str| {
+            stored(
+                Role::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: id.to_string(),
+                    name: "httpflow".to_string(),
+                    input: serde_json::json!({"url": "https://lab.example/"}),
+                    thought_signature: None,
+                }],
+            )
+        };
+        let probe_result = |id: &str, powered_by: &str| {
+            stored(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: id.to_string(),
+                    content: format!(
+                        "HTTP 200 OK\nURL: https://lab.example/\nx-powered-by: {powered_by}\n\nbody"
+                    ),
+                    is_error: None,
+                }],
+            )
+        };
+        let mut scan = ObservedNodeStackScan::default();
+        let mut messages = vec![text(Role::User, "assess https://lab.example")];
+        let steps: Vec<Vec<StoredMessage>> = vec![
+            vec![probe_use("a")],
+            vec![probe_result("a", "PHP")],
+            vec![text(Role::Assistant, "not node")],
+            vec![probe_use("b")],
+            vec![probe_result("b", "Express")],
+        ];
+        assert_eq!(
+            scan.check(&messages),
+            super::prompting::observed_node_stack(&messages)
+        );
+        for step in steps {
+            messages.extend(step);
+            assert_eq!(
+                scan.check(&messages),
+                super::prompting::observed_node_stack(&messages),
+                "watermark disagreed at {} messages",
+                messages.len()
+            );
+        }
+        // History shrink re-primes instead of trusting the watermark.
+        messages.truncate(1);
+        assert_eq!(
+            scan.check(&messages),
+            super::prompting::observed_node_stack(&messages)
+        );
     }
 }
 

@@ -2866,20 +2866,23 @@ pub fn draw(frame: &mut Frame, app: &dyn TuiState) {
     // Suggestions are read many times while composing one frame. Bump the
     // epoch here so the memo is scoped to exactly this frame.
     app.advance_command_suggestions_epoch();
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::alphacode_tui::tui::markdown::with_deferred_mermaid_render_context(|| {
-            draw_inner(frame, app)
-        })
-    })) {
+    // Recovered draw panics render a fallback frame below; suppress panic
+    // output so the crash hook does not also mark the session crashed.
+    let draw_result = {
+        let _guard = crate::alphacode_core::panic_util::suppress_panic_output();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::alphacode_tui::tui::markdown::with_deferred_mermaid_render_context(|| {
+                draw_inner(frame, app)
+            })
+        }))
+    };
+    match draw_result {
         Ok(()) => {}
         Err(payload) => render_recovered_panic_frame(frame, &payload),
     }
-    // Adapt the finished frame for light backgrounds, then apply the user's
-    // configured colors, which must not be luminance-flipped. Working at the
-    // buffer level covers every widget and overlay without touching individual
-    // color call sites. See `palette::adapt_buffer_for_palette` for the ordering.
-    crate::alphacode_tui_style::adapt_buffer_for_theme(frame.buffer_mut());
-    crate::alphacode_tui_style::palette::adapt_buffer_for_palette(frame.buffer_mut());
+    // Compose the light-theme and configured-palette transforms in one buffer
+    // pass after rendering all widgets.
+    crate::alphacode_tui_style::adapt_buffer_for_display(frame.buffer_mut());
     adapt_buffer_for_emoji_preference(frame.buffer_mut());
     // Cache eviction/clearing can outlive the last visible image. Carry Kitty
     // deletion commands on any completed frame so terminal-side pixel storage

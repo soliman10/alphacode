@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useId } from 'react';
+import { memo, useState, useEffect, useRef, useId } from 'react';
 import {
   Layers,
   DollarSign,
@@ -11,7 +11,8 @@ import {
   Zap,
   FolderOpen,
 } from 'lucide-react';
-import { cn } from '../../utils/helpers';
+import { cn, errorMessage } from '../../utils/helpers';
+import { contextProgressPercent, contextUsagePercent } from '../../utils/contextUsage';
 import { useTranslation } from '../../i18n/useTranslation';
 import { bridge, type TokenMetrics, type ModelInfo } from '../../services/bridge';
 
@@ -25,7 +26,7 @@ interface TelemetryBarProps {
   onCompactContext: () => Promise<boolean>;
 }
 
-export function TelemetryBar({
+export const TelemetryBar = memo(function TelemetryBar({
   className,
   activeToolCount = 0,
   activeModel = '',
@@ -95,7 +96,9 @@ export function TelemetryBar({
   const effectiveMax = hasContext ? liveMetrics.contextMax ?? 0 : 0;
   const contextLabel = !hasContext
     ? (isAr ? 'استخدام السياق غير متاح' : 'Context usage unavailable')
-    : estimated ? (isAr ? 'تقدير استخدام السياق' : 'Estimated context usage')
+    : effectiveMax <= 0
+      ? (isAr ? 'عدد الرموز معروف، لكن حد نافذة السياق غير متاح' : 'Token count is available; the context window limit is unknown')
+      : estimated ? (isAr ? 'تقدير استخدام السياق' : 'Estimated context usage')
       : (isAr ? 'استخدام نافذة السياق' : 'Context window usage');
   const effectiveSpeed = liveMetrics.tokensPerSec;
   const effectiveCost = liveMetrics.sessionCostUsd;
@@ -108,12 +111,14 @@ export function TelemetryBar({
     ? effectiveWs.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || effectiveWs
     : '';
 
-  const tokenPercent =
-    effectiveMax > 0 ? Math.min(100, Math.round((effectiveUsed / effectiveMax) * 100)) : 0;
+  const tokenPercent = contextUsagePercent(effectiveUsed, effectiveMax);
+  // Keep the visual bar within its accessible 0–100 range while preserving
+  // the actual percentage in the text and value description when over limit.
+  const progressPercent = contextProgressPercent(tokenPercent);
 
   const getProgressColor = () => {
-    if (tokenPercent >= 80) return 'bg-rose-500';
-    if (tokenPercent >= 50) return 'bg-amber-400';
+    if (tokenPercent >= 80) return 'bg-[var(--ac-danger)]';
+    if (tokenPercent >= 50) return 'bg-[var(--ac-warning)]';
     return 'bg-[var(--ac-gold)]';
   };
 
@@ -135,7 +140,7 @@ export function TelemetryBar({
         setCompactError(isAr ? 'تعذر ضغط السياق. حاول مرة أخرى.' : 'Context compaction did not complete. Try again.');
       }
     } catch (error) {
-      setCompactError(error instanceof Error ? error.message : String(error));
+      setCompactError(errorMessage(error, isAr ? 'حدث خطأ غير متوقع.' : 'An unexpected error occurred.'));
     } finally {
       setIsCompacting(false);
     }
@@ -171,11 +176,16 @@ export function TelemetryBar({
                 className="ac-status-progress w-20 h-1.5 rounded-full bg-[var(--ac-control-hover)] overflow-hidden ms-1"
                 role="progressbar"
                 aria-label={contextLabel}
-                aria-valuenow={tokenPercent}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                  aria-valuenow={progressPercent}
+                aria-valuetext={isAr
+                  ? `${effectiveUsed.toLocaleString()} من ${effectiveMax.toLocaleString()} رمزًا، ${tokenPercent}٪${estimated ? '، تقديري' : ''}`
+                  : `${effectiveUsed.toLocaleString()} of ${effectiveMax.toLocaleString()} tokens, ${tokenPercent}%${estimated ? ', estimated' : ''}`}
               >
                 <div
                   className={cn('h-full motion-safe:transition-[width] duration-200 rounded-full', getProgressColor())}
-                  style={{ width: `${tokenPercent}%` }}
+                  style={{ width: `${progressPercent}%` }}
                 />
               </div>
             </>
@@ -187,12 +197,14 @@ export function TelemetryBar({
           type="button"
           onClick={handleCompact}
           disabled={isCompacting || compactDisabled}
-          title={isAr ? 'ضغط وتقليص حجم نافذة السياق (/compact)' : 'Compact context window (/compact)'}
+          title={compactDisabled
+            ? (isAr ? 'الضغط غير متاح الآن. أوقف الطلب الجاري أو أعد الاتصال وافتح محادثة.' : 'Compaction is unavailable right now. Stop the current request, reconnect, or open a conversation.')
+            : (isAr ? 'ضغط وتقليص حجم نافذة السياق (/compact)' : 'Compact context window (/compact)')}
           aria-busy={isCompacting}
           className={cn(
             'flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium transition-all active:scale-95 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60',
             compactedSuccess
-              ? 'bg-emerald-500/20 text-[var(--ac-success)] border border-emerald-500/30'
+              ? 'bg-[var(--ac-success-bg)] text-[var(--ac-success)] border border-[var(--ac-success-border)]'
               : 'bg-[var(--ac-control)] hover:bg-[var(--ac-control-hover)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] hover:border-[var(--ac-border-glow)]',
           )}
         >
@@ -257,15 +269,28 @@ export function TelemetryBar({
             <Cpu className="w-3 h-3 text-[var(--ac-gold)]" />
             <span className="max-w-32 truncate font-semibold" title={effectiveModel}>{effectiveModel}</span>
             {effectiveProvider && (
-              <span className="text-[10px] text-[var(--ac-text-dim)] uppercase">({effectiveProvider})</span>
+              <bdi
+                dir="ltr"
+                title={effectiveProvider}
+                className="max-w-20 truncate text-[10px] text-[var(--ac-text-dim)] uppercase"
+              >
+                ({effectiveProvider})
+              </bdi>
             )}
           </div>
         )}
 
         {/* Real Session Cost & Token Usage from backend ledger */}
         <div className="relative" ref={costDetails}>
-          <button ref={costToggle} type="button" aria-expanded={showCostDetails} aria-controls={showCostDetails ? costDetailsId : undefined} onClick={() => setShowCostDetails(!showCostDetails)}
-            className="flex items-center gap-1.5 hover:text-[var(--ac-text)] cursor-pointer transition-colors">
+          <button
+            ref={costToggle}
+            type="button"
+            aria-label={isAr ? 'عرض استهلاك الجلسة والتكلفة التقديرية' : 'Show session usage and estimated cost'}
+            aria-expanded={showCostDetails}
+            aria-controls={showCostDetails ? costDetailsId : undefined}
+            onClick={() => setShowCostDetails(!showCostDetails)}
+            className="ac-status-cost-toggle flex items-center gap-1.5 hover:text-[var(--ac-text)] cursor-pointer transition-colors"
+          >
           <DollarSign className="w-3.5 h-3.5 text-[var(--ac-success)]" />
           <span>{isAr ? 'التكلفة:' : 'Cost:'}</span>
           <span className="text-[var(--ac-text)] font-semibold">
@@ -314,9 +339,9 @@ export function TelemetryBar({
 
         {/* Lifetime requests indicator when > 0 */}
         {liveMetrics.lifetimeRequests > 0 && (
-          <div className="flex items-center gap-1.5" title="Lifetime requests">
-            <Clock className="w-3.5 h-3.5 text-[var(--ac-info)]" />
-            <span>{liveMetrics.lifetimeRequests} req</span>
+          <div className="flex items-center gap-1.5" title={isAr ? 'إجمالي الطلبات' : 'Lifetime requests'}>
+            <Clock className="w-3.5 h-3.5 text-[var(--ac-info)]" aria-hidden="true" />
+            <span>{liveMetrics.lifetimeRequests} {isAr ? 'طلب' : 'req'}</span>
           </div>
         )}
 
@@ -335,11 +360,13 @@ export function TelemetryBar({
             title={`${isAr ? 'فرع Git الحالي:' : 'Current Git Branch:'} ${effectiveBranch}`}
           >
             <GitBranch className="w-3.5 h-3.5 text-[var(--ac-text-muted)]" />
-            <span className="font-semibold text-[var(--ac-text)]">{effectiveBranch}</span>
+            <bdi dir="ltr" className="max-w-36 truncate font-semibold text-[var(--ac-text)]">
+              {effectiveBranch}
+            </bdi>
           </div>
         )}
 
       </div>
     </footer>
   );
-}
+});

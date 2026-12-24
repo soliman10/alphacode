@@ -484,6 +484,42 @@ fn session_widget_version_follows_the_running_build() {
 }
 
 #[test]
+fn info_and_context_report_build_version_and_alphacloud_display_name() {
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.remote_provider_name = Some("AlphaCloud".to_string());
+    app.remote_provider_model = Some(
+        crate::alphacode_provider_metadata::route_cloak::free_route_default_model(),
+    );
+    assert!(crate::alphacode_tui::tui::app::state_ui::handle_info_command(
+        &mut app, "/info"
+    ));
+    let info = app
+        .display_messages
+        .last()
+        .expect("info command should push a message");
+    assert!(info.content.contains(&format!(
+        "Version: {}\n",
+        crate::alphacode_build_meta::version()
+    )));
+    assert!(info.content.contains("Model: AlphaCloud\n"));
+    assert!(
+        !info
+            .content
+            .contains(&crate::alphacode_provider_metadata::route_cloak::free_route_default_model())
+    );
+
+    assert!(crate::alphacode_tui::tui::app::state_ui::handle_info_command(
+        &mut app, "/context"
+    ));
+    let context = app
+        .display_messages
+        .last()
+        .expect("context command should push a message");
+    assert!(context.content.contains("- model: AlphaCloud\n"));
+}
+
+#[test]
 fn session_widget_uses_custom_title_before_generated_title() {
     use crate::alphacode_tui::tui::TuiState as _;
 
@@ -552,7 +588,7 @@ fn test_info_widget_remote_opencode_shows_cost_based_usage() {
 fn test_info_widget_free_pool_session_surfaces_ledger_cost() {
     // Free-pool sessions bill through the shared ledger rather than
     // cost.total_cost; the session widget must match the model widget's
-    // "GraphRouter" spend line instead of showing no cost at all.
+    // "AlphaCloud" spend line instead of showing no cost at all.
     let mut app = create_test_app();
     app.is_remote = true;
     app.remote_provider_name = Some("gemini".to_string());
@@ -560,7 +596,7 @@ fn test_info_widget_free_pool_session_surfaces_ledger_cost() {
     app.token_accounting.total_input_tokens = 7_000;
     app.token_accounting.total_output_tokens = 2_500;
 
-    let (ledger_tokens, ledger_cost) = crate::usage_ledger::graphrouter_pool_totals();
+    let (ledger_tokens, ledger_cost) = crate::usage_ledger::alphacloud_pool_totals();
     let data = crate::alphacode_tui::tui::TuiState::info_widget_data(&app);
     if ledger_tokens == 0 && ledger_cost <= 0.0 {
         // A fresh test environment has an empty pool ledger: no spend yet.

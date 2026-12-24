@@ -247,12 +247,12 @@ impl crate::alphacode_app_core::provider::Provider for RejectedFreeProvider {
         _resume_session_id: Option<&str>,
     ) -> anyhow::Result<crate::alphacode_app_core::provider::EventStream> {
         anyhow::bail!(
-            "GraphRouter request failed (status: 429 Too Many Requests).\nGraphRouter is rate limited."
+            "AlphaCloud request failed (status: 429 Too Many Requests).\nAlphaCloud is rate limited."
         );
     }
 
     fn name(&self) -> &str {
-        "GraphRouter"
+        "AlphaCloud"
     }
 
     fn model(&self) -> String {
@@ -261,7 +261,7 @@ impl crate::alphacode_app_core::provider::Provider for RejectedFreeProvider {
 
     fn set_model(&self, model: &str) -> anyhow::Result<()> {
         let bare = model
-            .strip_prefix("graphrouter:")
+            .strip_prefix("alphacloud:")
             .ok_or_else(|| anyhow::anyhow!("recovery left the free profile"))?;
         *self.model.lock().unwrap() = bare.to_string();
         Ok(())
@@ -273,13 +273,13 @@ impl crate::alphacode_app_core::provider::Provider for RejectedFreeProvider {
 }
 
 #[test]
-fn graphrouter_rate_limit_retries_with_fixed_delay() {
+fn alphacloud_rate_limit_retries_with_fixed_delay() {
     let provider = Arc::new(RejectedFreeProvider {
         model: Arc::new(std::sync::Mutex::new("synthetic/free".to_string())),
     });
     let mut agent = Agent::new(provider, crate::alphacode_app_core::tool::Registry::empty());
     let error =
-        "GraphRouter request failed (status: 429 Too Many Requests).\nGraphRouter is rate limited.";
+        "AlphaCloud request failed (status: 429 Too Many Requests).\nAlphaCloud is rate limited.";
     let mut attempts = 0;
     let short_wait = format!("{error}\n\"retry_after_seconds\":22");
     for retry in 1..=3 {
@@ -439,7 +439,7 @@ async fn ctf_completion_retries_actionable_work_without_looping_on_unchanged_sta
     let budget = Agent::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS as usize;
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
-        1 + budget + 1,
+        1 + budget * 2 + 1,
         "expected the initial call plus one bounded continuation budget plus one mission nudge"
     );
 }
@@ -971,4 +971,15 @@ async fn provider_retry_delay_preserves_turn_and_remains_cancellable() {
     .await
     .expect("retry delay must be announced and cancellation must stay responsive");
     assert!(result.unwrap_err().is::<super::super::TurnInterrupted>());
+}
+
+#[test]
+fn stream_open_deadline_outlasts_single_provider_waits() {
+    // Defaults: header 600s, effort-scaled idle up to 1200s. The open
+    // budget must exceed either single wait by a wide margin so queued
+    // admission-gate work is not killed, while still bounding a wedge.
+    let deadline =
+        compute_stream_open_deadline(Duration::from_secs(600), Duration::from_secs(1200));
+    assert_eq!(deadline, Duration::from_secs(5400));
+    assert!(deadline > Duration::from_secs(1200));
 }

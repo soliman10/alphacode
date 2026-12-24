@@ -122,7 +122,7 @@ pub fn help_reference() -> Vec<Line<'static>> {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            "/model  choose a model   /resume  open a chat   /theme  appearance",
+            "Type a message to chat, or try /model to pick a model  •  /resume to continue  •  /theme to personalize",
             Style::default().fg(muted_text_color()),
         ),
     ]));
@@ -223,25 +223,31 @@ pub fn help_reference() -> Vec<Line<'static>> {
     lines.push(Line::from(""));
 
     let shortcuts: &[(&str, &str)] = &[
-        ("Enter", "Send prompt; while working, send guidance"),
-        ("Shift/Alt+Enter", "New line in input"),
-        ("\\ then Enter", "New line on any terminal"),
-        ("F1", "Open or close help; / searches inside help"),
+        ("Enter", "Send message (or send a follow-up while working)"),
+        ("Shift/Alt+Enter", "Insert a new line"),
+        ("\\ then Enter", "Insert a new line on any terminal"),
+        ("F1", "Open/close help  •  / searches inside help"),
         ("/ [Tab]", "Show command suggestions"),
-        ("Up / Down", "Message history"),
-        ("Ctrl+B", "Move back one word"),
-        ("/model", "Open the model picker"),
-        ("Ctrl+K", "Kill to end of line"),
-        ("Ctrl+U", "Kill to beginning of line"),
-        ("Ctrl+L", "Focus side pane or clear view"),
-        ("Ctrl+C", "Cancel / interrupt"),
-        ("Esc", "Cancel / close overlay"),
-        ("Ctrl+1-4", "Resize side panel to 25/50/75/100%"),
         (
-            "Ctrl+5-9",
-            "Jump to prompt by recency (5 = 5th most recent)",
+            "Up / Down",
+            "Browse prompt history with a draft; scroll when empty",
         ),
-        ("Ctrl+N", "Toggle favorite model (in /model picker)"),
+        (
+            "Ctrl/Alt/Cmd+Up/Down",
+            "Recall queued prompts, then browse history",
+        ),
+        ("Ctrl+F", "Find text in the conversation"),
+        ("Alt+E", "Expand or collapse the newest error notice"),
+        ("Ctrl+B", "Move cursor back one word"),
+        ("/model", "Open the model picker"),
+        ("Ctrl+K", "Delete to end of line"),
+        ("Ctrl+U", "Delete to start of line"),
+        ("Ctrl+L", "Focus side pane or refresh the view"),
+        ("Ctrl+C", "Copy a selection; otherwise interrupt or quit"),
+        ("Esc", "Dismiss newest notice or close menus and overlays"),
+        ("Ctrl+1-4", "Resize side panel (25/50/75/100%)"),
+        ("Ctrl+5-9", "Jump to a recent prompt (5 = 5th most recent)"),
+        ("Ctrl+N", "Favorite/unfavorite model (in /model picker)"),
         ("Ctrl+O", "Set default model (in /model picker)"),
     ];
 
@@ -260,6 +266,19 @@ pub fn help_reference() -> Vec<Line<'static>> {
         );
     }
 
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(
+            "  Tip  ",
+            Style::default()
+                .fg(BrandTheme::accent())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "New here? Start with /model, then just type what you need in plain language.",
+            Style::default().fg(muted_text_color()),
+        ),
+    ]));
     lines.push(Line::from(""));
     lines.push(gradient_divider(56).alignment(Alignment::Center));
     lines.push(Line::from(""));
@@ -289,6 +308,7 @@ pub fn suggest_commands(input: &str) -> Vec<String> {
         vec![
             "/help".to_string(),
             "/model".to_string(),
+            "/login".to_string(),
             "/theme".to_string(),
             "/settings".to_string(),
         ]
@@ -565,7 +585,11 @@ mod tests {
         assert!(text.contains("Enter"));
         assert!(text.contains("/model"));
         assert!(text.contains("Ctrl+B"));
-        assert!(text.contains("while working, send guidance"));
+        assert!(text.contains("Ctrl+F"));
+        assert!(text.contains("scroll when empty"));
+        assert!(text.contains("Recall queued prompts, then browse history"));
+        assert!(text.contains("Copy a selection; otherwise interrupt or quit"));
+        assert!(text.contains("send a follow-up while working"));
         assert!(!text.contains("Toggle queue mode"));
     }
 

@@ -153,7 +153,7 @@ pub(crate) fn initial_model_for_runtime(
     api_base: &str,
     profile_id: Option<&str>,
 ) -> Result<String> {
-    if profile_id == Some(crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID) {
+    if profile_id == Some(crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID) {
         return Ok(crate::alphacode_provider_metadata::route_cloak::free_route_default_model());
     }
     if let Some(model) = env_model
@@ -246,7 +246,16 @@ pub(super) fn autodetected_openai_compatible_profile()
     // generic "OpenAI-compatible" profile in the model picker.
     let mut matches = openai_compatible_profiles()
         .iter()
-        .filter(|profile| profile.id != OPENAI_COMPAT_PROFILE.id)
+        // AlphaCloud is always "configured" (it is keyless and the shipped
+        // default), so it must not take part in credential autodetection:
+        // including it would make the unique-match scan below see two
+        // configured profiles whenever one real key (Chutes, DeepSeek, ...)
+        // is present, and the runtime would fall back to the generic
+        // "OpenAI-compatible" profile instead of that key's provider.
+        .filter(|profile| {
+            profile.id != OPENAI_COMPAT_PROFILE.id
+                && profile.id != crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID
+        })
         .filter_map(|profile| {
             let resolved = resolve_openai_compatible_profile(*profile);
             if crate::alphacode_base::provider_catalog::openai_compatible_profile_is_configured(
@@ -1266,7 +1275,7 @@ impl OpenRouterProvider {
                 openai_compatible_profile_id_for_api_base(&api_base).map(ToString::to_string)
             });
         let fixed_model = profile_id.as_deref()
-            == Some(crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID);
+            == Some(crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID);
         let supports_provider_features = !fixed_model && provider_features_enabled(&api_base);
         let supports_model_catalog = !fixed_model && model_catalog_enabled();
         let send_openrouter_headers = supports_provider_features;
@@ -1464,13 +1473,13 @@ impl OpenRouterProvider {
             })
         };
 
-        // Profiles like graphrouter use a virtual model ID (their automatic
+        // Profiles like alphacloud use a virtual model ID (their automatic
         // routing alias) that only exists on their gateway. Fetching /v1/models
         // returns unrelated paid models that break the static catalog. Disable
         // live model catalog for profiles whose static model list contains
         // virtual/gateway-only IDs.
         let disable_model_catalog =
-            profile.id == crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID;
+            profile.id == crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID;
 
         Ok(Self {
             client: crate::alphacode_provider_core::shared_http_client(),

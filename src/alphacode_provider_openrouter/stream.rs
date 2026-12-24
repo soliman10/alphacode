@@ -33,9 +33,9 @@ fn take_sse_event(buffer: &mut String, start: &mut usize, scan: &mut usize) -> O
 /// Extract visible text from OpenAI-compatible content. Most gateways emit a
 /// string, but some return the standard array-of-content-parts shape; ignoring
 /// that shape kept their tool calls while silently dropping assistant prose.
-fn text_from_content(content: &Value) -> Option<String> {
+fn take_text_from_content(content: &mut Value) -> Option<String> {
     match content {
-        Value::String(text) if !text.is_empty() => Some(text.clone()),
+        Value::String(text) if !text.is_empty() => Some(std::mem::take(text)),
         Value::Array(parts) => {
             let mut text = String::new();
             for part in parts {
@@ -43,7 +43,7 @@ fn text_from_content(content: &Value) -> Option<String> {
                 if kind.is_some_and(|kind| !matches!(kind, "text" | "output_text")) {
                     continue;
                 }
-                if let Some(part_text) = part.get("text").and_then(Value::as_str) {
+                if let Some(Value::String(part_text)) = part.get_mut("text") {
                     text.push_str(part_text);
                 }
             }
@@ -72,6 +72,11 @@ pub struct OpenRouterStream {
     provider_pin: Arc<Mutex<Option<ProviderPin>>>,
     finish_reason: Option<String>,
     message_end_emitted: bool,
+    /// Malformed frames dropped so far on this stream. Past
+    /// `MAX_MALFORMED_SSE_EVENTS` the stream errors instead of spinning
+    /// forever consuming garbage (the caller's idle timeout can never
+    /// fire while `poll_next` keeps finding frames to drop).
+    malformed_events: usize,
 }
 
 #[derive(Default)]
@@ -101,6 +106,7 @@ impl OpenRouterStream {
             provider_pin,
             finish_reason: None,
             message_end_emitted: false,
+            malformed_events: 0,
         }
     }
 
@@ -209,17 +215,14 @@ impl OpenRouterStream {
         name: Option<&str>,
         arguments: Option<&str>,
     ) {
-        let incoming_id = id
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
+        let incoming_id = id.map(str::trim).filter(|value| !value.is_empty());
 
         if self
             .tool_call_accumulators
             .get(&index)
             .is_some_and(|existing| {
-                incoming_id.as_ref().is_some_and(|incoming_id| {
-                    !existing.id.is_empty() && existing.id != *incoming_id
+                incoming_id.is_some_and(|incoming_id| {
+                    !existing.id.is_empty() && existing.id != incoming_id
                 })
             })
             && let Some(previous) = self.tool_call_accumulators.remove(&index)
@@ -232,7 +235,7 @@ impl OpenRouterStream {
         if tc.id.is_empty()
             && let Some(incoming_id) = incoming_id
         {
-            tc.id = incoming_id;
+            tc.id = incoming_id.to_string();
         }
 
         if tc.name.trim().is_empty()
@@ -250,12 +253,29 @@ impl OpenRouterStream {
         if let Some(event) = self.pending.pop_front() {
             return Some(event);
         }
+        if self.message_end_emitted {
+            return None;
+        }
 
-        while let Some(event_str) = take_sse_event(
-            &mut self.buffer,
-            &mut self.buffer_start,
-            &mut self.buffer_scan,
-        ) {
+        // Bound the frames one call consumes without yielding: a flood of
+        // heartbeat/comment or otherwise non-yielding frames must return
+        // liveness to the caller instead of spinning inside `poll_next`,
+        // where the caller's idle timeout can never fire.
+        let mut frames_without_event = 0usize;
+        loop {
+            if frames_without_event >= 128 {
+                return Some(StreamEvent::ConnectionPhase {
+                    phase: crate::alphacode_message_types::ConnectionPhase::Streaming,
+                });
+            }
+            let Some(event_str) = take_sse_event(
+                &mut self.buffer,
+                &mut self.buffer_start,
+                &mut self.buffer_scan,
+            ) else {
+                break;
+            };
+            frames_without_event += 1;
             // Collect every `data:` line in the event. Keeping only the last one
             // silently dropped content whenever multiple events landed in a
             // single parsed chunk (see #565).
@@ -306,7 +326,7 @@ impl OpenRouterStream {
                 first_data
             };
 
-            let parsed: Value = match serde_json::from_str(data) {
+            let mut parsed: Value = match serde_json::from_str(data) {
                 Ok(v) => v,
                 Err(error) => {
                     // Some proxies drop the `\n\n` event separator or split an
@@ -335,11 +355,26 @@ impl OpenRouterStream {
                             continue;
                         }
                     }
+                    self.malformed_events += 1;
                     crate::alphacode_logging::warn(&format!(
                         "OpenRouter SSE JSON parse failed at line {}, column {}",
                         error.line(),
                         error.column()
                     ));
+                    if self.malformed_events
+                        > crate::alphacode_provider_core::MAX_MALFORMED_SSE_EVENTS
+                    {
+                        self.message_end_emitted = true;
+                        self.tool_call_accumulators.clear();
+                        return Some(StreamEvent::Error {
+                            message: format!(
+                                "Stream exceeded the malformed SSE event limit ({} > {})",
+                                self.malformed_events,
+                                crate::alphacode_provider_core::MAX_MALFORMED_SSE_EVENTS
+                            ),
+                            retry_after_secs: None,
+                        });
+                    }
                     continue;
                 }
             };
@@ -370,25 +405,35 @@ impl OpenRouterStream {
             }
 
             // Parse choices
-            if let Some(choices) = parsed.get("choices").and_then(|c| c.as_array()) {
+            if let Some(choices) = parsed.get_mut("choices").and_then(Value::as_array_mut) {
                 for choice in choices {
-                    if let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) {
-                        if let Some(reasoning_content) = delta
-                            .get("reasoning_content")
-                            .or_else(|| delta.get("reasoning"))
-                            .and_then(|c| c.as_str())
+                    let delta = if choice.get("delta").is_some() {
+                        choice.get_mut("delta")
+                    } else {
+                        choice.get_mut("message")
+                    };
+                    if let Some(delta) = delta {
+                        let reasoning = if delta.get("reasoning_content").is_some() {
+                            delta.get_mut("reasoning_content")
+                        } else {
+                            delta.get_mut("reasoning")
+                        };
+                        if let Some(Value::String(reasoning_content)) = reasoning
                             && !reasoning_content.is_empty()
                         {
                             // A delta is incremental, even when it repeats the previous
                             // token or starts with the same prefix. Prefix deduplication
                             // silently deleted valid model output.
-                            self.pending.push_back(StreamEvent::ThinkingDelta(
-                                reasoning_content.to_string(),
-                            ));
+                            self.pending
+                                .push_back(StreamEvent::ThinkingDelta(std::mem::take(
+                                    reasoning_content,
+                                )));
                         }
 
                         // Text content
-                        if let Some(content) = delta.get("content").and_then(text_from_content) {
+                        if let Some(content) =
+                            delta.get_mut("content").and_then(take_text_from_content)
+                        {
                             self.pending.push_back(StreamEvent::TextDelta(content));
                         }
 
@@ -686,6 +731,35 @@ mod tests {
             Some(Ok(StreamEvent::MessageEnd { .. }))
         ));
         assert!(matches!(stream.next().now_or_never(), Some(None)));
+    }
+
+    #[test]
+    fn malformed_frame_flood_errors_past_the_cap() {
+        let mut stream = test_stream();
+        stream.buffer = "data: {not-json}\n\n"
+            .repeat(crate::alphacode_provider_core::MAX_MALFORMED_SSE_EVENTS + 5);
+        let mut event = None;
+        for _ in 0..10 {
+            event = stream.parse_next_event();
+            if event.is_some() {
+                break;
+            }
+        }
+        assert!(
+            matches!(&event, Some(StreamEvent::Error { message, .. }) if message.contains("malformed SSE event limit")),
+            "expected malformed-cap error, got {event:?}"
+        );
+        assert!(stream.parse_next_event().is_none());
+    }
+
+    #[test]
+    fn heartbeat_frame_flood_yields_liveness_instead_of_spinning() {
+        let mut stream = test_stream();
+        stream.buffer = ": heartbeat\n\n".repeat(500);
+        assert!(matches!(
+            stream.parse_next_event(),
+            Some(StreamEvent::ConnectionPhase { .. })
+        ));
     }
 
     #[test]

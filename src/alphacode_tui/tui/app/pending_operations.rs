@@ -66,7 +66,14 @@ pub(super) struct PendingModelPickerLoad {
     pub(super) request_id: u64,
     pub(super) signature: ModelPickerCacheSignature,
     pub(super) picker_started: Instant,
+    pub(super) agent_picker: Option<PendingAgentModelPicker>,
     pub(super) receiver: mpsc::Receiver<anyhow::Result<ModelPickerRoutesResult>>,
+}
+
+pub(super) struct PendingAgentModelPicker {
+    pub(super) target: crate::alphacode_tui::tui::AgentModelTarget,
+    pub(super) configured: Option<String>,
+    pub(super) inherit_summary: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +108,27 @@ pub(super) struct ModelPickerCache {
 pub(super) struct ModelPickerRoutesResult {
     pub(super) routes: Vec<crate::provider::ModelRoute>,
     pub(super) routes_ms: u128,
+    /// Picker entries already built from `routes` on the background loader
+    /// thread, so installing a completed load does not repeat the grouping,
+    /// sorting, and preference-store reads on the UI thread. `None` only if
+    /// a loader ever delivers routes without building entries.
+    pub(super) built: Option<BuiltModelPicker>,
+}
+
+/// Output of the pure model-picker entry build (see
+/// `inline_interactive::model_picker::build_model_picker_entries`). Carries
+/// everything the install step needs so it never has to rescan the routes.
+pub(super) struct BuiltModelPicker {
+    pub(super) entries: Vec<super::super::PickerEntry>,
+    /// Routes after picker-boundary filtering, returned to the caller (the
+    /// remote path stores them back as its route catalog).
+    pub(super) routes: Vec<crate::provider::ModelRoute>,
+    pub(super) model_count: usize,
+    pub(super) available_entries: usize,
+    pub(super) per_provider: String,
+    pub(super) grouping_ms: u128,
+    pub(super) timestamp_ms: u128,
+    pub(super) entries_ms: u128,
 }
 
 #[derive(Debug, Clone)]

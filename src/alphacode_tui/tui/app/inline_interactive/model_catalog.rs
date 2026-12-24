@@ -58,7 +58,7 @@ pub(super) fn filter_routes_by_provider_allowlist(
     let Some(allowlist) = allowlist else {
         return routes;
     };
-    let allowed: Vec<String> = allowlist
+    let allowed: HashSet<String> = allowlist
         .iter()
         .map(|entry| normalize(entry))
         .filter(|entry| !entry.is_empty())
@@ -67,7 +67,13 @@ pub(super) fn filter_routes_by_provider_allowlist(
         return routes;
     }
 
-    let route_matches = |route: &crate::provider::ModelRoute| -> bool {
+    let mut keep = Vec::with_capacity(routes.len());
+    for route in &routes {
+        if route.model == current_model {
+            keep.push(true);
+            continue;
+        }
+
         let provider = normalize(&route.provider);
         let api_method = normalize(&route.api_method);
         // "openai-compatible:myprofile" normalizes to "openaicompatible:myprofile";
@@ -77,23 +83,34 @@ pub(super) fn filter_routes_by_provider_allowlist(
             .split_once(':')
             .map(|(_, profile)| normalize(profile))
             .unwrap_or_default();
-        allowed.iter().any(|entry| {
-            *entry == provider
-                || *entry == api_method
-                || (!profile_id.is_empty() && *entry == profile_id)
-                || crate::provider::model_route_provider_labels_match(&route.provider, entry)
-        })
-    };
-
-    let filtered: Vec<crate::provider::ModelRoute> = routes
-        .iter()
-        .filter(|route| route.model == current_model || route_matches(route))
-        .cloned()
-        .collect();
-    if filtered.is_empty() {
+        let provider_allowed = match provider.as_str() {
+            "claude" | "anthropic" => allowed.contains("claude") || allowed.contains("anthropic"),
+            "gemini" | "google" => allowed.contains("gemini") || allowed.contains("google"),
+            "copilot" | "githubcopilot" => {
+                allowed.contains("copilot")
+                    || allowed.contains("copilotcode")
+                    || allowed.contains("githubcopilot")
+            }
+            "auto" => allowed.contains("auto") || allowed.contains("openrouter"),
+            "bedrock" | "awsbedrock" => {
+                allowed.contains("bedrock") || allowed.contains("awsbedrock")
+            }
+            _ => allowed.contains(provider.as_str()),
+        };
+        keep.push(
+            provider_allowed
+                || allowed.contains(api_method.as_str())
+                || (!profile_id.is_empty() && allowed.contains(profile_id.as_str())),
+        );
+    }
+    if !keep.iter().any(|include| *include) {
         routes
     } else {
-        filtered
+        routes
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(route, include)| include.then_some(route))
+            .collect()
     }
 }
 
@@ -281,7 +298,7 @@ impl App {
         }
 
         let tier = crate::subscription_catalog::effective_tier();
-        let existing = routes
+        let existing: HashSet<&str> = routes
             .iter()
             .filter(|route| {
                 route
@@ -289,19 +306,25 @@ impl App {
                     .eq_ignore_ascii_case(crate::subscription_catalog::ALPHACODE_ROUTE_API_METHOD)
             })
             .filter_map(|route| crate::subscription_catalog::canonical_model_id(&route.model))
-            .collect::<HashSet<_>>();
-        for model in crate::subscription_catalog::curated_models()
+            .collect();
+        let advertised = require_remote_advertisement.then(|| {
+            remote_available_entries
+                .iter()
+                .filter_map(|available| crate::subscription_catalog::canonical_model_id(available))
+                .collect::<HashSet<_>>()
+        });
+        let missing_models: Vec<_> = crate::subscription_catalog::curated_models()
             .iter()
             .filter(|model| {
                 tier.allows(model.min_tier)
                     && !existing.contains(model.id)
-                    && (!require_remote_advertisement
-                        || remote_available_entries.iter().any(|available| {
-                            crate::subscription_catalog::canonical_model_id(available)
-                                == Some(model.id)
-                        }))
+                    && advertised
+                        .as_ref()
+                        .is_none_or(|advertised| advertised.contains(model.id))
             })
-        {
+            .collect();
+        drop(existing);
+        for model in missing_models {
             routes.push(crate::provider::ModelRoute {
                 model: model.id.to_string(),
                 provider: crate::subscription_catalog::ALPHACODE_PROVIDER_DISPLAY_NAME.to_string(),
@@ -415,27 +438,29 @@ impl App {
             .cloned()
             .collect();
         if !missing.is_empty() {
-            let existing: HashSet<(String, String, String)> = routes
+            let existing: HashSet<(&str, &str, &str)> = routes
                 .iter()
                 .map(|route| {
                     (
-                        route.model.clone(),
-                        route.provider.clone(),
-                        route.api_method.clone(),
+                        route.model.as_str(),
+                        route.provider.as_str(),
+                        route.api_method.as_str(),
                     )
                 })
                 .collect();
-            for route in
+            let additions: Vec<_> =
                 crate::provider::remote_model_routes_fallback(remote_provider_name, &missing)
-            {
-                if !existing.contains(&(
-                    route.model.clone(),
-                    route.provider.clone(),
-                    route.api_method.clone(),
-                )) {
-                    routes.push(route);
-                }
-            }
+                    .into_iter()
+                    .filter(|route| {
+                        !existing.contains(&(
+                            route.model.as_str(),
+                            route.provider.as_str(),
+                            route.api_method.as_str(),
+                        ))
+                    })
+                    .collect();
+            drop(existing);
+            routes.extend(additions);
         }
         // Detailed provider hydration describes ordinary configured routes. A
         // signed-in Alphacode subscriber still needs the managed route for each
@@ -523,9 +548,19 @@ impl App {
             return false;
         }
 
-        let Some(path) = remote_model_catalog_cache_path() else {
+        let Some(snapshot) = Self::load_remote_model_catalog_cache_snapshot() else {
             return false;
         };
+        self.hydrate_remote_model_catalog_snapshot(snapshot)
+    }
+
+    /// Read and validate the persisted remote catalog snapshot. Pure file
+    /// I/O with no `App` state, so the background picker loader can run it
+    /// off the input thread; the synchronous hydrate above is for callers
+    /// that already hold a catalog-shaped hole to fill.
+    pub(super) fn load_remote_model_catalog_cache_snapshot()
+    -> Option<crate::alphacode_provider_core::ModelCatalogSnapshot> {
+        let path = remote_model_catalog_cache_path()?;
         if std::fs::metadata(&path)
             .ok()
             .is_some_and(|metadata| metadata.len() > REMOTE_MODEL_CATALOG_CACHE_MAX_BYTES)
@@ -534,11 +569,9 @@ impl App {
                 "Ignoring oversized remote model catalog cache {}",
                 path.display()
             ));
-            return false;
+            return None;
         }
-        let Ok(cache) = crate::storage::read_json::<RemoteModelCatalogCache>(&path) else {
-            return false;
-        };
+        let cache = crate::storage::read_json::<RemoteModelCatalogCache>(&path).ok()?;
         if cache.version != REMOTE_MODEL_CATALOG_CACHE_VERSION
             || cache.origin != remote_model_catalog_cache_origin()
             || !remote_model_catalog_cache_is_fresh(
@@ -546,17 +579,23 @@ impl App {
                 remote_model_catalog_observed_at_unix_secs(),
             )
             || !remote_model_catalog_snapshot_is_safe(&cache.snapshot)
+            || !cache.snapshot.has_routes()
         {
-            return false;
+            return None;
         }
-
-        self.hydrate_remote_model_catalog_snapshot(cache.snapshot)
+        Some(cache.snapshot)
     }
 }
 
 impl App {
     pub(in crate::alphacode_tui::tui::app) fn invalidate_model_picker_cache(&mut self) {
-        self.model_picker_cache = None;
+        // Keep the entries as a stale-while-revalidate paint: the revision
+        // bump makes the next open serve them immediately and refresh in
+        // the background instead of rebuilding routes/entries on the input
+        // thread. Dropping them here is what turned every catalog update,
+        // auth change, and model switch into a cold synchronous rebuild on
+        // the next `/model`. A completed refresh replaces the entries, and
+        // an empty/single-model result still clears them at install time.
         self.model_picker_catalog_revision = self.model_picker_catalog_revision.wrapping_add(1);
         self.pending_model_picker_load = None;
         self.model_picker_load_request_id = self.model_picker_load_request_id.wrapping_add(1);

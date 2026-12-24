@@ -11,7 +11,7 @@ impl App {
                 "gui\nAlphaCode also has a desktop GUI: run `alphacode gui` in a terminal to open it, or `alphacode gui --web` for the browser version. The GUI and the TUI share the same sessions."
             }
             "mcp" => {
-                "mcp\nModel Context Protocol servers are configured in ~/.alphacode/mcp.json (user-level, trusted). Servers defined inside a repository (.alphacode/mcp.json or .mcp.json) are discoverable but never run automatically. Edit the file, then ask the agent to reload MCP servers."
+                "mcp\n/mcp or /mcp status lists configured servers, transport, and current status. In a local TUI, run /mcp add burp to install Burp's standard local HTTP endpoint, set BURP_MCP_TOKEN to Burp's agent token, then run /restart to load the new config. If AlphaCode was started without the variable, exit and launch it from an environment where it is set; /restart cannot change the process environment. Then check /mcp status. Use /mcp edit for other servers or to change the saved definition. In Settings → Connectors in the GUI, you can add, test, enable, disable, and remove servers. For remote TUI sessions, MCP config belongs on the server machine; use that machine's GUI Connectors page or edit its file.\n\nBurp Suite Professional: create an MCP agent in Burp's Agents tab and copy its token. Burp listens on the same computer only.\n\nCaido's documented server is a community project and can be built locally; see https://docs.caido.io/app/tutorials/mcp.\n\nServers defined inside a repository (.alphacode/mcp.json or .mcp.json) are discoverable but never run automatically. Review and copy a project server into your user config before running it."
             }
             "find" | "search" => {
                 "/find [text]\nFind text in the transcript and jump to each match.\n\nOpens a search bar above the composer. The query filters the transcript live, Enter and the arrow keys step through the matches (scrolling the viewport to each one), Alt+C toggles case-sensitivity, and Esc closes the bar.\n\n/find\nOpen the search with an empty query.\n\n/find needle\nOpen the search with 'needle' already filled in.\n\nCtrl+F does the same thing with the keyboard."
@@ -131,6 +131,9 @@ impl App {
             }
             "dictate" | "dictation" => {
                 "/dictate\nRun the configured external speech-to-text command and inject the transcript into alphacode.\n\nConfigure [dictation] in ~/.alphacode/config.toml:\n  command       shell command that prints transcript to stdout,\n                for example ~/.local/bin/my-whisper-script --grammar-target code\n  mode          insert|append|replace|send\n  key           optional hotkey (for example alt+;)\n  timeout_secs  max wait time"
+            }
+            "computer-voice" | "desktop-voice" => {
+                "/computer-voice (alias: /desktop-voice)\nRun the configured dictation command and send its transcript as a task for AlphaCode's desktop tool. Run the command again or use your configured dictation hotkey to stop capture. This always sends the transcript to the active conversation; consequential desktop actions still follow the desktop safety rules.\n\nConfigure [dictation].command in ~/.alphacode/config.toml."
             }
             "poke" => {
                 "/poke [on|off|status]\nPoke the model to resume when it has stopped with incomplete todos.\n\n\

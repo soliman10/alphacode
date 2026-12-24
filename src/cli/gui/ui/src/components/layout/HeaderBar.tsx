@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { BrandMark } from './BrandMark';
 import type { CSSProperties } from 'react';
+import { memo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useTranslation } from '../../i18n/useTranslation';
 import { cn } from '../../utils/helpers';
@@ -36,13 +37,15 @@ const noDrag: ExtCSS = { WebkitAppRegion: 'no-drag' };
 interface HeaderBarProps {
   connectionStatus: ConnectionStatus;
   toolCount?: number;
+  artifactCount?: number;
   activeProvider?: string;
   providers?: ProviderDescriptor[];
 }
 
-export function HeaderBar({
+export const HeaderBar = memo(function HeaderBar({
   connectionStatus,
   toolCount = 0,
+  artifactCount = 0,
   activeProvider = '',
   providers = [],
 }: HeaderBarProps) {
@@ -63,6 +66,10 @@ export function HeaderBar({
   } = useApp();
   const { t, lang } = useTranslation();
   const isAr = lang === 'ar';
+  const artifactCountLabel = isAr
+    ? `الملفات المحفوظة: ${artifactCount}`
+    : `${artifactCount} saved ${artifactCount === 1 ? 'file' : 'files'}`;
+  const visibleArtifactCount = artifactCount > 99 ? '99+' : artifactCount;
 
   const statusConfig = {
     connected: { label: t('connected'), dot: 'var(--ac-success)' },
@@ -132,6 +139,7 @@ export function HeaderBar({
       <div className="ac-header-brand flex items-center gap-2 min-w-0">
         {/* Sidebar toggle */}
         <button
+          type="button"
           onClick={() => setSidebarOpen(!sidebarOpen)}
           style={noDrag as CSSProperties}
           className={cn(
@@ -187,6 +195,7 @@ export function HeaderBar({
           const isActive = activeTab === tab.id;
           return (
             <button
+              type="button"
               key={tab.id}
               onClick={() => setActiveTab(tab.id)}
               aria-current={isActive ? 'page' : undefined}
@@ -211,6 +220,7 @@ export function HeaderBar({
           aria-pressed={toolsCatalogOpen}
           aria-label={isAr ? 'كتالوج الأدوات' : 'Tools'}
           title={isAr ? 'تصفح أدوات ومهارات AlphaCode (Ctrl+T)' : 'Browse AlphaCode Tools & Skills (Ctrl+T)'}
+          aria-keyshortcuts="Control+T Meta+T"
           className="ac-hbtn"
         >
           <Wrench size={15} aria-hidden="true" />
@@ -223,12 +233,13 @@ export function HeaderBar({
           onClick={() => setWorkflowOpen(!workflowOpen)}
           aria-pressed={workflowOpen}
           aria-controls={workflowOpen ? 'workflow-panel' : undefined}
-          aria-label={t('workflowPanel')}
-          title={t('workflowPanel')}
+          aria-label={artifactCount > 0 ? `${t('workflowPanel')}, ${artifactCountLabel}` : t('workflowPanel')}
+          title={artifactCount > 0 ? `${t('workflowPanel')} · ${artifactCountLabel}` : t('workflowPanel')}
           className="ac-hbtn"
         >
           <LayoutList size={15} aria-hidden="true" />
           <span className="hidden xl:inline">{t('workflowPanel')}</span>
+          {artifactCount > 0 && <span className="ac-hbtn-count" aria-hidden="true">{visibleArtifactCount}</span>}
         </button>
 
         {/* Connection: quiet while healthy, loud only when something needs attention. */}
@@ -244,6 +255,7 @@ export function HeaderBar({
               onClick={() => openSettingsSection('providers')}
               title={tooltip}
               aria-label={`${statusConfig.label}${activeProvider ? ` · ${activeProvider}` : ''}`}
+              aria-busy={connectionStatus === 'connecting'}
               data-status={connectionStatus}
               className="ac-conn ac-header-connection"
             >
@@ -252,7 +264,7 @@ export function HeaderBar({
               ) : (
                 <span aria-hidden="true" className="ac-conn-dot" style={{ background: statusConfig.dot }} />
               )}
-              <span className="ac-connection-label truncate">{label}</span>
+              <span className="ac-connection-label truncate" aria-live="polite" aria-atomic="true">{label}</span>
             </button>
           );
         })()}
@@ -274,6 +286,7 @@ export function HeaderBar({
             className="ac-hbtn ac-hbtn--icon ac-optional-header-control"
             title={`${t('commandPalette')} (Ctrl+Shift+P)`}
             aria-label={t('commandPalette')}
+            aria-keyshortcuts="Control+Shift+P Meta+Shift+P"
           >
             <Command size={15} aria-hidden="true" />
           </button>
@@ -295,6 +308,7 @@ export function HeaderBar({
         {/* Native Window Controls */}
         <div className="flex items-center gap-0.5 shrink-0" style={noDrag as CSSProperties}>
           <button
+            type="button"
             onClick={() => sendWindowEvent('minimize')}
             className="h-8 w-8 flex items-center justify-center rounded-lg hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] transition cursor-pointer"
             title={isAr ? 'تصغير' : 'Minimize'}
@@ -303,6 +317,7 @@ export function HeaderBar({
             <Minus size={13} aria-hidden="true" />
           </button>
           <button
+            type="button"
             onClick={() => sendWindowEvent('maximize')}
             className="h-8 w-8 flex items-center justify-center rounded-lg hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] transition cursor-pointer"
             title={isAr ? 'تكبير / استعادة' : 'Maximize / Restore'}
@@ -311,8 +326,9 @@ export function HeaderBar({
             <Square size={12} aria-hidden="true" />
           </button>
           <button
+            type="button"
             onClick={() => sendWindowEvent('close')}
-            className="h-8 w-8 flex items-center justify-center rounded-lg hover:bg-rose-600 hover:text-white text-[var(--ac-text-muted)] transition cursor-pointer"
+            className="h-8 w-8 flex items-center justify-center rounded-lg hover:bg-[var(--ac-danger-solid)] hover:text-[var(--ac-on-danger)] text-[var(--ac-text-muted)] transition cursor-pointer"
             title={isAr ? 'إغلاق' : 'Close'}
             aria-label={isAr ? 'إغلاق' : 'Close'}
           >
@@ -323,4 +339,4 @@ export function HeaderBar({
       </div>
     </header>
   );
-}
+});

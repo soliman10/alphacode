@@ -8,7 +8,7 @@ use crate::{
 
 use super::{
     args::{Args, Command},
-    dispatch, hot_exec, output, terminal,
+    commands, dispatch, doctor, hot_exec, output, terminal,
 };
 
 fn sync_output_style_from_config() {
@@ -28,11 +28,176 @@ fn spawn_background_thread(name: &'static str, job: impl FnOnce() + Send + 'stat
     }
 }
 
+/// Whether argv (without the program name) may be an invocation that only
+/// prints help/version text or runs the read-only doctor: `-h`/`--help`/
+/// `-V`/`--version` anywhere before `--`, or `help`/`version`/`doctor` as
+/// the first positional argument. Values of the known value-taking global
+/// flags are skipped so `--model x doctor` is still seen; an unrecognized
+/// flag is treated as boolean, which can only miss the early path, never
+/// misroute it. Conservative by design: a false positive only parses args
+/// early and falls through to full startup, and the real parser still
+/// decides what the invocation means (help/version flags exit inside it).
+fn is_early_invocation<S: AsRef<str>>(argv: impl IntoIterator<Item = S>) -> bool {
+    // Global flags that consume the next argv token as their value (see
+    // `Args`); `--flag=value` forms need no skipping. Keep in sync when a
+    // value-taking global is added — a missing entry only loses the early
+    // path for invocations that put that flag before the subcommand.
+    const VALUE_FLAGS: &[&str] = &[
+        "-p",
+        "--provider",
+        "-C",
+        "--cwd",
+        "--remote-working-dir",
+        "--auto-update",
+        "--resume",
+        "--spawn-hotkey",
+        "--reload-target",
+        "--parent-pid",
+        "--socket",
+        "-m",
+        "--model",
+        "--provider-profile",
+        "--tool-profile",
+        "--tools",
+        "--disabled-tools",
+        "--mcp-tools",
+        "--mcp-tools-token-threshold",
+    ];
+    let mut first_positional = true;
+    let mut skip_value = false;
+    for arg in argv {
+        let arg = arg.as_ref();
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        match arg {
+            "--" => return false,
+            "-h" | "--help" | "-V" | "--version" => return true,
+            _ if arg.starts_with('-') => {
+                skip_value = VALUE_FLAGS.contains(&arg);
+            }
+            _ => {
+                if first_positional && matches!(arg, "help" | "version" | "doctor") {
+                    return true;
+                }
+                first_positional = false;
+            }
+        }
+    }
+    false
+}
+
+/// Whether parsed args are plain enough for the early path to run
+/// `version`/`doctor` itself without skipping dispatch-prelude work.
+///
+/// Anything the dispatch prelude would act on — resume resolution, the
+/// reload helper, a named provider profile, tool-exposure overrides, the
+/// GUI flag — sends the invocation through full startup instead, where
+/// that prelude runs as before. The one-time config migrations are not a
+/// reason to fall through: the early path runs them itself.
+fn early_path_is_plain(args: &Args) -> bool {
+    args.resume.is_none()
+        && !args.internal_reload_helper
+        && args.provider_profile.is_none()
+        && args.tool_profile.is_none()
+        && args.tools.is_none()
+        && args.disabled_tools.is_none()
+        && !args.disable_base_tools
+        && !args.gui
+}
+
+/// Run a help/version/doctor invocation before the Tokio runtime and TLS
+/// provider exist, returning `Some(result)` when this process is done.
+///
+/// Called from `main` ahead of runtime construction (the hotkey
+/// short-circuits there are the precedent): building a multi-thread
+/// runtime and installing the crypto provider dominated these commands'
+/// latency, and none of them open a socket or spawn a task. Help never
+/// returns from the clap parse — clap prints and exits inside it, exactly
+/// as it did from full startup, just without the runtime/TLS/thread/
+/// telemetry/health/update-check side effects first. Plain `version` and
+/// `doctor` run synchronously here, skipping that same machinery; doctor
+/// still reads the real config and probes the real PATH.
+///
+/// Returns `None` for anything else — including peek false positives and
+/// version/doctor invocations carrying flags the dispatch prelude owns
+/// (see [`early_path_is_plain`]) — and full startup then re-parses and
+/// proceeds exactly as before. The early parse itself has no side effects
+/// beyond clap's own help/error exits, so re-parsing is safe.
+pub fn try_run_early_invocation() -> Option<Result<()>> {
+    // File-controlled debug clients get a parent-death signal armed in the
+    // dispatch prelude; decline so their startup sequence is unchanged.
+    if std::env::var_os("ALPHACODE_DEBUG_CMD_PATH").is_some() {
+        return None;
+    }
+    if !is_early_invocation(std::env::args().skip(1)) {
+        return None;
+    }
+
+    startup_profile::init();
+    terminal::install_panic_hook();
+    startup_profile::mark("panic_hook");
+
+    let args = Args::parse();
+    let json = match &args.command {
+        Some(Command::Version { json }) => *json,
+        Some(Command::Doctor { json }) => *json,
+        _ => return None,
+    };
+    if !early_path_is_plain(&args) {
+        return None;
+    }
+    let is_doctor = matches!(args.command, Some(Command::Doctor { .. }));
+
+    if let Err(error) = prepare_args(&args) {
+        return Some(Err(error));
+    }
+
+    // The same one-time config migrations the dispatch prelude runs before
+    // these commands, in the same position relative to the command: before
+    // the config cache is first populated by the doctor's checks.
+    crate::config::Config::migrate_legacy_swarm_spawn_mode_once();
+    crate::config::Config::migrate_idle_animation_off_once();
+
+    let result = if is_doctor {
+        // Doctor reports the emoji setting from the output-style state, so
+        // sync it from config the way full startup does before dispatch.
+        sync_output_style_from_config();
+        doctor::run_doctor(json)
+    } else {
+        commands::run_version_command(json)
+    };
+    if let Err(error) = &result {
+        report_main_error(error);
+    }
+    Some(result)
+}
+
 pub async fn run() -> Result<()> {
     startup_profile::init();
 
     terminal::install_panic_hook();
     startup_profile::mark("panic_hook");
+
+    // Fallback for invocations the pre-runtime early path in `main`
+    // declined (guarded flags, debug-client arming, or a library entry
+    // point that never went through `main`): help/version still must not
+    // pay for config sync, health monitoring, telemetry, or subsystem
+    // wiring, so parse first and dispatch version directly. Anything else
+    // falls through to full startup below with the already-parsed args.
+    let mut pre_parsed_args = None;
+    if is_early_invocation(std::env::args().skip(1)) {
+        let args = parse_and_prepare_args()?;
+        if matches!(args.command, Some(Command::Version { .. })) {
+            if let Err(e) = dispatch::run_main(args).await {
+                report_main_error(&e);
+                return Err(e);
+            }
+            return Ok(());
+        }
+        pre_parsed_args = Some(args);
+    }
 
     // Start system-profile detection on a background thread as early as
     // possible — the TUI needs the perf policy from it, and the earlier we
@@ -56,12 +221,9 @@ pub async fn run() -> Result<()> {
         "alphacode-session-bak-prune",
         crate::session::prune_old_session_backups,
     );
-    // Pre-warm the config cache on a background thread so the first config
-    // read (file I/O + TOML parse + env overrides) overlaps with the
-    // provider-registration calls below instead of blocking the critical
-    // path. If the background thread is still running when sync_output_style
-    // below calls config(), the read lock will wait — still no worse than
-    // synchronous loading, but in the common case the cache is already hot.
+    // Pre-warm the config cache while startup registers providers and wires
+    // subsystem callbacks. Defer the first synchronous config read until that
+    // setup is done so it does not immediately join the prewarm work.
     spawn_background_thread(
         "alphacode-config-prewarm",
         crate::config::prewarm_config_cache,
@@ -71,7 +233,6 @@ pub async fn run() -> Result<()> {
     // Wire config-reload reactions without making config depend on auth/bus:
     // when the config cache reloads, invalidate the auth-status cache and
     // broadcast a models-updated event.
-    sync_output_style_from_config();
     crate::config::on_config_reloaded(sync_output_style_from_config);
     crate::config::on_config_reloaded(crate::alphacode_base::auth::AuthStatus::invalidate_cache);
     crate::config::on_config_reloaded(|| crate::bus::Bus::global().publish_models_updated());
@@ -137,6 +298,11 @@ pub async fn run() -> Result<()> {
         })
     }));
 
+    // Apply config-derived output settings after startup wiring has had time to
+    // overlap the background config read. The reload listener above is already
+    // registered, so changes after this initial snapshot remain live.
+    sync_output_style_from_config();
+
     // Keybinding default warnings are non-critical: fire them on a detached
     // thread so they never add to the perceived startup latency.
     spawn_background_thread(
@@ -191,15 +357,24 @@ pub async fn run() -> Result<()> {
                             // `ensure_context_fits` will pick up the elevated usage.
                         }
                         crate::session_watchdog::RecoveryAction::StallDetected => {
+                            // The watchdog only reaches this arm when all
+                            // subsystems have been idle beyond the stall
+                            // threshold *while work is in flight*
+                            // (`logging::watchdog::is_busy()`), i.e. a real
+                            // hang. Do not fake `health::heartbeat` for each
+                            // subsystem here: that overwrote the liveness
+                            // timestamps and hid the stall from the health
+                            // snapshot without recovering anything. The
+                            // in-flight work's own `WorkGuard` (`begin_work`)
+                            // owns the busy state, and the stall watchdog
+                            // (`watchdog.stall`) dumps the phase, detail, and
+                            // per-thread state that actually identifies the
+                            // hang. Log it and let the cooldown rate-limit
+                            // repeat verdicts.
                             crate::logging::warn(
-                                "session_watchdog: process-wide stall detected; \
-                                 attempting to wake subsystems",
+                                "session_watchdog: process-wide stall detected while work is \
+                                 in flight; see watchdog.stall diagnostics",
                             );
-                            // Nudge each registered subsystem so the next heartbeat
-                            // breaks the all-idle condition.
-                            for sub in ["main", "agent_loop", "tui_render", "ambient", "swarm"] {
-                                health::heartbeat(sub);
-                            }
                         }
                         crate::session_watchdog::RecoveryAction::ConnectionRefresh => {
                             crate::logging::warn(
@@ -231,7 +406,10 @@ pub async fn run() -> Result<()> {
     telemetry::record_upgrade_if_needed();
     startup_profile::mark("telemetry_check");
 
-    let args = parse_and_prepare_args()?;
+    let args = match pre_parsed_args {
+        Some(args) => args,
+        None => parse_and_prepare_args()?,
+    };
 
     // Check if a newer binary was installed by a previous session's auto-update
     // but the current process is still the old one (e.g. the user ran the old
@@ -352,7 +530,17 @@ pub fn register_external_provider_runtimes() {
 
 fn parse_and_prepare_args() -> Result<Args> {
     let args = Args::parse();
-    validate_gui_args(&args)?;
+    prepare_args(&args)?;
+    Ok(args)
+}
+
+/// Apply the process-level effects of parsed args (cwd, quiet, trace,
+/// socket, process title). Split from parsing so the early path can parse
+/// first, decide whether it may run the command itself, and only then
+/// commit these effects — a fall-through to full startup must not apply
+/// them twice.
+fn prepare_args(args: &Args) -> Result<()> {
+    validate_gui_args(args)?;
     startup_profile::mark("args_parse");
 
     if let Some(chord) = args.spawn_hotkey.as_deref() {
@@ -369,16 +557,16 @@ fn parse_and_prepare_args() -> Result<Args> {
     validate_remote_working_dir(args.remote_working_dir.as_deref())?;
 
     if args.trace {
-        crate::alphacode_core::env::set_var("ALPHACODE_TRACE", "1");
+        logging::enable_trace();
     }
 
     if let Some(ref socket) = args.socket {
         server::set_socket_path(socket);
     }
 
-    crate::cli::proctitle::set_initial_title(&args);
+    crate::cli::proctitle::set_initial_title(args);
 
-    Ok(args)
+    Ok(())
 }
 
 fn validate_gui_args(args: &Args) -> Result<()> {
@@ -873,6 +1061,73 @@ mod tests {
         assert_eq!(args.spawn_hotkey.as_deref(), Some("shift+cmd+'"));
         assert!(matches!(args.command, Some(Command::SelfDev { .. })));
     }
+    #[test]
+    fn early_invocation_detection() {
+        for argv in [
+            vec!["--help"],
+            vec!["-h"],
+            vec!["--version"],
+            vec!["-V"],
+            vec!["help"],
+            vec!["help", "run"],
+            vec!["version"],
+            vec!["version", "--json"],
+            vec!["--quiet", "version"],
+            vec!["run", "--help"],
+            vec!["doctor"],
+            vec!["doctor", "--json"],
+            vec!["--quiet", "doctor"],
+            vec!["help", "doctor"],
+            vec!["--model", "x", "doctor"],
+            vec!["--provider", "auto", "version"],
+            vec!["-C", "/tmp", "doctor"],
+            vec!["--model=x", "doctor"],
+        ] {
+            assert!(is_early_invocation(argv.iter().copied()), "{argv:?}");
+        }
+        for argv in [
+            vec![],
+            vec!["run", "hello"],
+            vec!["run", "doctor"],
+            vec!["--quiet"],
+            vec!["run", "--", "--help"],
+            vec!["run", "explain --help please"],
+            vec!["serve"],
+            // A value that merely spells a subcommand is not one.
+            vec!["--model", "doctor"],
+            vec!["--cwd", "help"],
+        ] {
+            assert!(!is_early_invocation(argv.iter().copied()), "{argv:?}");
+        }
+    }
+
+    /// The early path may only run version/doctor itself when the dispatch
+    /// prelude would have nothing to do; each flag the prelude owns must
+    /// send the invocation through full startup instead.
+    #[test]
+    fn early_path_plain_args_guard() {
+        for argv in [
+            vec!["alphacode", "version"],
+            vec!["alphacode", "version", "--json"],
+            vec!["alphacode", "doctor"],
+            vec!["alphacode", "--quiet", "doctor", "--json"],
+            vec!["alphacode", "--cwd", "/tmp", "doctor"],
+        ] {
+            assert!(early_path_is_plain(&parse_args(&argv)), "{argv:?}");
+        }
+        for argv in [
+            vec!["alphacode", "--resume", "abc", "doctor"],
+            vec!["alphacode", "--provider-profile", "p", "doctor"],
+            vec!["alphacode", "--tool-profile", "minimal", "version"],
+            vec!["alphacode", "--tools", "bash", "doctor"],
+            vec!["alphacode", "--disabled-tools", "bash", "doctor"],
+            vec!["alphacode", "--disable-base-tools", "doctor"],
+            vec!["alphacode", "--gui", "doctor"],
+        ] {
+            assert!(!early_path_is_plain(&parse_args(&argv)), "{argv:?}");
+        }
+    }
+
     #[test]
     fn external_provider_runtimes_register_and_instantiate() {
         register_external_provider_runtimes();

@@ -840,7 +840,7 @@ impl SkillRegistry {
         let allowed_tools =
             allowed_tools.map(|s| s.split(',').map(|t| t.trim().to_string()).collect());
         let search_text = build_skill_search_text(&frontmatter_name, &description, &body);
-        let mut reference_files: HashMap<String, String> = HashMap::new();
+        let mut reference_files: HashMap<String, String> = HashMap::with_capacity(references.len());
         for (key, content) in references {
             reference_files.insert((*key).to_string(), (*content).to_string());
         }
@@ -1021,12 +1021,18 @@ impl SkillRegistry {
             let has_triggers = !skill.triggers.is_empty();
             let (score, vocabulary) = if !has_triggers {
                 // The skill declares no triggers, so its description is the
-                // only routing signal it has.
+                // only routing signal it has. Description prose is the
+                // weakest signal there is — one shared word ("vulnerability"
+                // in a parser-fix request) must not inject a whole skill
+                // body; require two distinct prose hits. Explicit name or
+                // alias mentions bypass scoring above, so a skill asked
+                // for by name still loads.
                 let prose = skill_match_terms(skill.as_ref());
-                (
-                    prose.iter().filter(|term| covered(term)).count(),
-                    prose.len(),
-                )
+                let hits = prose.iter().filter(|term| covered(term)).count();
+                if hits < 2 {
+                    continue;
+                }
+                (hits, prose.len())
             } else {
                 let hits = declared.iter().filter(|term| covered(term)).count();
                 // Declared triggers are authoritative: without a trigger hit
@@ -1540,7 +1546,19 @@ fn resolve_dynamic_context_blocked(content: &str) -> String {
 impl Skill {
     /// Get the full prompt content for this skill
     pub fn get_prompt(&self) -> String {
-        let mut prompt = format!(
+        use std::fmt::Write as _;
+
+        let reference_capacity = self.reference_files.len().saturating_mul(128);
+        let mut prompt = String::with_capacity(
+            self.name
+                .len()
+                .saturating_add(self.description.len())
+                .saturating_add(self.content.len())
+                .saturating_add(reference_capacity)
+                .saturating_add(192),
+        );
+        let _ = write!(
+            prompt,
             "# Skill: {}\n\n{}\n\n{}",
             self.name, self.description, self.content
         );
@@ -1557,11 +1575,16 @@ impl Skill {
                 "Load one with `skill_manage` (action=read, name=\"<skill>\", \
                  reference=\"<name>\") when its surface appears:\n\n",
             );
-            for (name, description) in self.reference_index() {
+            for name in self.list_references() {
+                let description = self
+                    .reference_files
+                    .get(name)
+                    .map(|body| reference_description(body))
+                    .unwrap_or_default();
                 if description.is_empty() {
-                    prompt.push_str(&format!("- `{name}`\n"));
+                    let _ = writeln!(prompt, "- `{name}`");
                 } else {
-                    prompt.push_str(&format!("- `{name}` — {description}\n"));
+                    let _ = writeln!(prompt, "- `{name}` — {description}");
                 }
             }
         }
@@ -1784,7 +1807,22 @@ impl Skill {
 }
 
 fn build_skill_search_text(name: &str, description: &str, content: &str) -> String {
-    normalize_skill_search_text(&format!("{}\n{}\n{}", name, description, content))
+    // Feed the parts straight into the normalizer instead of `format!`-ing a
+    // whole-body intermediate string first: that intermediate was one extra
+    // body-sized allocation (and copy) per skill on every registry load.
+    // The newline separators keep part boundaries token boundaries, exactly
+    // as the formatted string did.
+    normalize_skill_search_text(
+        name.chars()
+            .chain(std::iter::once('\n'))
+            .chain(description.chars())
+            .chain(std::iter::once('\n'))
+            .chain(content.chars()),
+        name.len()
+            .saturating_add(description.len())
+            .saturating_add(content.len())
+            .saturating_add(2),
+    )
 }
 
 /// Normalize explicit mention tokens once per message. Preserve hyphenated
@@ -1975,16 +2013,24 @@ fn skill_declared_terms(skill: &Skill) -> std::collections::HashSet<String> {
     terms
 }
 
-/// How many distinct skill terms a message must cover before the skill is
-/// considered a match.
+/// How many distinct declared terms a message must cover before the
+/// skill is considered a match.
 ///
-/// One. Requiring two sounds safer but made the matcher useless in practice:
-/// real requests are short and reuse only a word or two of a long description
-/// ("hunt bugs in this API" shares exactly one term with the security skill).
-/// The stopword and generic-term filters are what keep this precise, not an
-/// arithmetic bar the user cannot see.
-fn auto_invoke_threshold(_term_count: usize) -> usize {
-    1
+/// One for a narrow skill: its few triggers are distinctive, and real
+/// requests are short ("clone this website" shares one term with the
+/// craft skill). Two for a skill declaring a wide trigger surface
+/// (more than 24 declared terms — the bug-bounty playbook is the
+/// bundled example): with that many hooks in the water, a single
+/// incidental hit ("report", "target", "security" drifting through a
+/// coding request) is noise, and the cost of a false activation is a
+/// whole hunt brief plus engagement side effects. Explicit mentions
+/// (the skill's name, an alias, or a multiword trigger phrase) bypass
+/// scoring entirely in [`SkillRegistry::find_auto_invoke_match`], so
+/// "bug bounty", "security audit", and "hunt for bugs" still route on
+/// their own; what the second hit buys is that no *single generic
+/// word* can declare an engagement.
+fn auto_invoke_threshold(term_count: usize) -> usize {
+    if term_count > 24 { 2 } else { 1 }
 }
 
 /// Normalize frontmatter aliases: trim, drop empties/duplicates, keep order.
@@ -2001,13 +2047,13 @@ fn normalize_aliases(aliases: Option<Vec<String>>) -> Vec<String> {
     out
 }
 
-fn normalize_skill_search_text(text: &str) -> String {
+fn normalize_skill_search_text(chars: impl Iterator<Item = char>, capacity: usize) -> String {
     // Single pass equivalent of lowercasing, replacing punctuation with
     // separators, splitting on whitespace and joining with single spaces.
     // Avoids four whole-string allocations per skill at startup.
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(capacity);
     let mut pending_space = false;
-    for lowered in text.chars().flat_map(char::to_lowercase) {
+    for lowered in chars.flat_map(char::to_lowercase) {
         if lowered.is_ascii_alphanumeric() {
             if pending_space && !out.is_empty() {
                 out.push(' ');
@@ -2094,6 +2140,46 @@ mod reference_index_tests {
         let description = reference_description(&body);
         assert!(description.chars().count() <= 101, "{description}");
         assert!(description.ends_with('…'));
+    }
+
+    #[test]
+    fn wide_trigger_surface_requires_two_hits() {
+        use super::auto_invoke_threshold;
+        assert_eq!(auto_invoke_threshold(8), 1, "narrow skill: one hit");
+        assert_eq!(auto_invoke_threshold(24), 1);
+        assert_eq!(auto_invoke_threshold(25), 2, "wide skill: two hits");
+        assert_eq!(auto_invoke_threshold(60), 2);
+    }
+
+    #[test]
+    fn one_generic_word_does_not_auto_invoke_bugbounty() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = super::SkillRegistry::load_for_working_dir(Some(dir.path())).unwrap();
+        for message in [
+            "write the report for this refactor",
+            "summarise the findings from the test run",
+            "rename the target variable",
+            "what is the scope of this variable",
+            "improve the security of this password hashing",
+        ] {
+            assert_ne!(
+                registry.find_auto_invoke_match(message).as_deref(),
+                Some("bugbounty"),
+                "one generic word activated the hunt playbook: {message}"
+            );
+        }
+        // Two strong signals, or an explicit phrase, still route.
+        for message in [
+            "hunt for vulnerabilities in this trading platform API",
+            "run a bug bounty on this api",
+            "hunt for bugs in the parser",
+        ] {
+            assert_eq!(
+                registry.find_auto_invoke_match(message).as_deref(),
+                Some("bugbounty"),
+                "explicit hunt phrasing must still route: {message}"
+            );
+        }
     }
 
     #[test]

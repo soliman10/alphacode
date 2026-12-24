@@ -231,10 +231,25 @@ export function DiffViewer({
   const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
   const [loadError, setLoadError] = useState('');
   const diffSequence = useRef(0);
+  const gitActionSequence = useRef(0);
+  const workspaceDirRef = useRef(workspaceDir);
+  workspaceDirRef.current = workspaceDir;
   const [viewMode, setViewMode] = useState<DiffViewMode>('unified');
   const [selectedFileIdx, setSelectedFileIdx] = useState(0);
   const [fileFilter, setFileFilter] = useState('');
-  const [copiedFile, setCopiedFile] = useState(false);
+  const fileFilterRef = useRef(fileFilter);
+  fileFilterRef.current = fileFilter;
+  const selectedFilePathRef = useRef<string | undefined>(undefined);
+  const fileFilterInputRef = useRef<HTMLInputElement>(null);
+  const discardTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const discardConfirmRef = useRef<HTMLButtonElement | null>(null);
+  const [copyFeedback, setCopyFeedback] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const copyTimer = useRef<number | undefined>(undefined);
+  const copySequence = useRef(0);
+  useEffect(() => () => {
+    copySequence.current++;
+    window.clearTimeout(copyTimer.current);
+  }, []);
 
   const refreshDiffs = useCallback(async () => {
     if (!workspaceDir || connectionStatus !== 'connected') return;
@@ -245,11 +260,17 @@ export function DiffViewer({
       const { diff, status } = await bridge.fetchDiff(workspaceDir);
       if (diffSequence.current !== request) return;
       const parsed = parseGitUnifiedDiff(diff, status);
+      const selectedPath = selectedFilePathRef.current;
+      const query = fileFilterRef.current.trim().toLowerCase();
+      const matchingFiles = query
+        ? parsed.filter(file => file.newPath.toLowerCase().includes(query) || file.oldPath.toLowerCase().includes(query))
+        : parsed;
       setLiveFiles(parsed);
-      setSelectedFileIdx(prev => (prev >= parsed.length ? 0 : prev));
+      setSelectedFileIdx(selectedPath
+        ? Math.max(0, matchingFiles.findIndex(file => file.newPath === selectedPath))
+        : 0);
     } catch (error) {
       if (diffSequence.current !== request) return;
-      setLiveFiles([]);
       setLoadError(error instanceof Error ? error.message : String(error));
     } finally {
       if (diffSequence.current === request) setIsLoading(false);
@@ -261,6 +282,34 @@ export function DiffViewer({
     return () => { diffSequence.current++; };
   }, [refreshDiffs, propsFiles]);
 
+  // A retained snapshot is useful during a failed refresh, but it must never
+  // appear under a different workspace while that workspace is loading.
+  useEffect(() => {
+    setLiveFiles([]);
+    setLoadError('');
+    setSelectedFileIdx(0);
+    selectedFilePathRef.current = undefined;
+  }, [workspaceDir]);
+
+  useEffect(() => {
+    gitActionSequence.current++;
+    gitPending.current = false;
+    setGitBusy(false);
+    setGitFeedback(null);
+    setConfirmDiscardPath(null);
+  }, [workspaceDir]);
+
+  useEffect(() => {
+    if (confirmDiscardPath) discardConfirmRef.current?.focus({ preventScroll: true });
+  }, [confirmDiscardPath]);
+
+  const cancelDiscardConfirmation = () => {
+    setConfirmDiscardPath(null);
+    window.requestAnimationFrame(() => {
+      if (discardTriggerRef.current?.isConnected) discardTriggerRef.current.focus({ preventScroll: true });
+    });
+  };
+
   const files = propsFiles ?? liveFiles;
 
   const filteredFiles = useMemo(() => {
@@ -269,7 +318,9 @@ export function DiffViewer({
     return files.filter(f => f.newPath.toLowerCase().includes(q) || f.oldPath.toLowerCase().includes(q));
   }, [files, fileFilter]);
 
-  const activeFile = filteredFiles[selectedFileIdx] || filteredFiles[0];
+  const currentSelectedFileIdx = Math.min(selectedFileIdx, Math.max(0, filteredFiles.length - 1));
+  const activeFile = filteredFiles[currentSelectedFileIdx];
+  selectedFilePathRef.current = activeFile?.newPath;
   const parsedLines = useMemo(() => parsePatch(activeFile?.patch || ''), [activeFile]);
 
   const totalAdditions = useMemo(() => files.reduce((acc, f) => acc + f.additions, 0), [files]);
@@ -282,11 +333,14 @@ export function DiffViewer({
     message?: string,
   ) => {
     if (gitPending.current || connectionStatus !== 'connected') return;
+    const actionWorkspace = workspaceDir;
+    const request = ++gitActionSequence.current;
     gitPending.current = true;
     setGitBusy(true);
     setGitFeedback(null);
     try {
       const res = await bridge.gitAction(op, path, message);
+      if (gitActionSequence.current !== request || workspaceDirRef.current !== actionWorkspace) return;
       const summaryText = res.stdout?.trim() || res.stderr?.trim() || (isAr ? 'تم تنفيذ عملية Git بنجاح' : `Git ${op} completed`);
       setGitFeedback({
         ok: res.ok !== false,
@@ -300,22 +354,30 @@ export function DiffViewer({
       }
       await refreshDiffs();
     } catch (err) {
+      if (gitActionSequence.current !== request || workspaceDirRef.current !== actionWorkspace) return;
       setGitFeedback({
         ok: false,
         text: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      gitPending.current = false;
-      setGitBusy(false);
+      if (gitActionSequence.current === request && workspaceDirRef.current === actionWorkspace) {
+        gitPending.current = false;
+        setGitBusy(false);
+      }
     }
   };
 
   const handleCopyPatch = async () => {
-    if (activeFile) {
-      if (!await copyTextToClipboard(activeFile.patch)) return;
-      setCopiedFile(true);
-      window.setTimeout(() => setCopiedFile(false), 2000);
-    }
+    if (!activeFile) return;
+    const request = ++copySequence.current;
+    window.clearTimeout(copyTimer.current);
+    let copied = false;
+    try { copied = await copyTextToClipboard(activeFile.patch); } catch { copied = false; }
+    if (request !== copySequence.current) return;
+    setCopyFeedback(copied ? 'copied' : 'failed');
+    copyTimer.current = window.setTimeout(() => {
+      if (request === copySequence.current) setCopyFeedback('idle');
+    }, copied ? 2000 : 3000);
   };
 
   return (
@@ -344,7 +406,7 @@ export function DiffViewer({
               <span className="text-[var(--ac-success)] font-medium">+{totalAdditions}</span>
               <span className="text-[var(--ac-danger)] font-medium">-{totalDeletions}</span>
               <span className="text-[var(--ac-text-dim)]">•</span>
-              <span className="text-[var(--ac-info)]">{stagedCount} staged</span>
+              <span className="text-[var(--ac-info)]">{stagedCount} {isAr ? 'مجهّز' : 'staged'}</span>
               <span className="text-[var(--ac-text-dim)]">•</span>
               <span className="text-[var(--ac-text-muted)] truncate max-w-xs">{workspaceDir || 'workspace'}</span>
             </div>
@@ -356,16 +418,19 @@ export function DiffViewer({
           <button
             onClick={refreshDiffs}
             disabled={isLoading || !workspaceDir || connectionStatus !== 'connected'}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--ac-bg-surface)] hover:bg-[var(--ac-bg-elevated)] text-[var(--ac-text)] border border-white/5 transition-colors cursor-pointer"
-            title={isAr ? 'تحديث الفروقات من Git' : 'Refresh Working Tree Diffs'}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--ac-bg-surface)] hover:bg-[var(--ac-bg-elevated)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] transition-colors cursor-pointer"
+            title={isAr ? 'تحديث فروقات شجرة العمل من Git' : 'Refresh Working Tree Diffs'}
           >
             <RefreshCw size={13} className={cn(isLoading && 'animate-spin text-ac-gold')} />
             <span className="hidden sm:inline">{isAr ? 'تحديث' : 'Refresh'}</span>
           </button>
 
-          <div className="flex items-center bg-[var(--ac-bg-surface)] p-0.5 rounded-lg border border-white/5">
+          <div className="flex items-center bg-[var(--ac-bg-surface)] p-0.5 rounded-lg border border-[var(--ac-border-subtle)]">
             <button
+              type="button"
               onClick={() => setViewMode('unified')}
+              aria-pressed={viewMode === 'unified'}
+              aria-label={isAr ? 'عرض موحّد للفروقات' : 'Show unified diff'}
               className={cn(
                 'flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all cursor-pointer',
                 viewMode === 'unified'
@@ -374,10 +439,13 @@ export function DiffViewer({
               )}
             >
               <AlignLeft className="w-3.5 h-3.5" />
-              <span>Unified</span>
+              <span>{isAr ? 'موحّد' : 'Unified'}</span>
             </button>
             <button
+              type="button"
               onClick={() => setViewMode('split')}
+              aria-pressed={viewMode === 'split'}
+              aria-label={isAr ? 'عرض مقسوم للفروقات' : 'Show split diff'}
               className={cn(
                 'flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all cursor-pointer',
                 viewMode === 'split'
@@ -386,18 +454,24 @@ export function DiffViewer({
               )}
             >
               <Columns className="w-3.5 h-3.5" />
-              <span>Split</span>
+              <span>{isAr ? 'مقسوم' : 'Split'}</span>
             </button>
           </div>
 
           <button
             onClick={handleCopyPatch}
             disabled={!activeFile}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--ac-bg-surface)] hover:bg-[var(--ac-bg-elevated)] text-[var(--ac-text)] border border-white/5 transition-colors cursor-pointer disabled:opacity-50"
+            aria-label={isAr ? 'نسخ الفروقات' : 'Copy diff'}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--ac-bg-surface)] hover:bg-[var(--ac-bg-elevated)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] transition-colors cursor-pointer disabled:opacity-50"
           >
-            {copiedFile ? <Check className="w-3.5 h-3.5 text-[var(--ac-success)]" /> : <Copy className="w-3.5 h-3.5" />}
-            <span>{copiedFile ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ' : 'Copy')}</span>
+            {copyFeedback === 'copied' ? <Check className="w-3.5 h-3.5 text-[var(--ac-success)]" /> : <Copy className="w-3.5 h-3.5" />}
+            <span aria-live="polite">{copyFeedback === 'copied'
+              ? (isAr ? 'تم النسخ' : 'Copied')
+              : copyFeedback === 'failed'
+                ? (isAr ? 'تعذر النسخ' : 'Copy failed')
+                : (isAr ? 'نسخ' : 'Copy')}</span>
           </button>
+          {copyFeedback === 'failed' && <span role="alert" className="sr-only">{isAr ? 'تعذر نسخ الفروقات إلى الحافظة.' : 'Could not copy the diff to the clipboard.'}</span>}
 
           {files.length > 0 && (propsFiles || connectionStatus === 'connected') && (
             <button
@@ -430,7 +504,7 @@ export function DiffViewer({
               }
             }}
             placeholder={isAr ? 'رسالة الالتزام (Commit message)…' : 'Commit message for staged changes…'}
-            className="flex-1 min-w-0 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-3 py-1.5 text-xs text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] outline-none focus:border-[var(--ac-gold)]"
+            className="flex-1 min-w-0 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-3 py-1.5 text-xs text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] outline-none focus:border-[var(--ac-gold)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
           />
           <button
             onClick={() => commitMessage.trim() && runGitAction('commit', undefined, commitMessage.trim())}
@@ -459,14 +533,38 @@ export function DiffViewer({
             {gitFeedback.ok ? <Check className="w-4 h-4 shrink-0" /> : <AlertCircle className="w-4 h-4 shrink-0" />}
             <span className="min-w-0 break-words whitespace-pre-wrap">{gitFeedback.text}</span>
           </div>
-          <button aria-label={isAr ? 'إغلاق الرسالة' : 'Dismiss Git message'} onClick={() => setGitFeedback(null)} className="text-[var(--ac-text-muted)] hover:text-white text-xs">
+          <button aria-label={isAr ? 'إغلاق الرسالة' : 'Dismiss Git message'} onClick={() => setGitFeedback(null)} className="text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] text-xs">
             ×
           </button>
         </div>
       )}
 
+      {!propsFiles && loadError && files.length > 0 && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--ac-danger-border)] bg-[var(--ac-danger-bg)] px-4 py-2 text-xs text-[var(--ac-danger)]">
+          <span className="min-w-0 break-words">{isAr
+            ? `تعذّر تحديث تغييرات Git؛ المعروض هو آخر إصدار تم تحميله. ${loadError}`
+            : `Could not refresh Git changes; showing the last loaded snapshot. ${loadError}`}</span>
+          <button
+            type="button"
+            onClick={() => { void refreshDiffs(); }}
+            disabled={isLoading || connectionStatus !== 'connected'}
+            className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-md border border-[var(--ac-danger-border)] px-2.5 font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:cursor-wait disabled:opacity-50"
+          >
+            <RefreshCw size={12} aria-hidden="true" className={cn(isLoading && 'animate-spin')} />
+            {isAr ? 'إعادة المحاولة' : 'Retry refresh'}
+          </button>
+        </div>
+      )}
+
+      {!propsFiles && workspaceDir && connectionStatus === 'connected' && isLoading && files.length === 0 && (
+        <div role="status" aria-live="polite" className="flex flex-1 items-center justify-center gap-2 p-6 text-sm text-[var(--ac-text-muted)]">
+          <Loader2 size={16} aria-hidden="true" className="animate-spin text-ac-gold" />
+          {isAr ? 'جارٍ تحميل تغييرات Git…' : 'Loading Git changes…'}
+        </div>
+      )}
+
       {/* Empty State: Working tree clean */}
-      {!propsFiles && (!workspaceDir || connectionStatus !== 'connected' || loadError) && (
+      {!propsFiles && files.length === 0 && (!workspaceDir || connectionStatus !== 'connected' || loadError) && (
         <div className="flex-1 grid place-items-center p-6 text-center">
           <div className="space-y-2 max-w-xl">
             <h2 className="font-semibold">{isAr ? 'تعذر عرض تغييرات Git' : 'Git changes unavailable'}</h2>
@@ -474,6 +572,26 @@ export function DiffViewer({
               {!workspaceDir ? (isAr ? 'افتح مجلد مستودع Git أولاً.' : 'Open a Git workspace to see changes.')
                 : connectionStatus !== 'connected' ? (isAr ? 'بانتظار الاتصال المحلي…' : 'Waiting for the local connection…') : loadError}
             </p>
+            {loadError && (
+              <>
+                {connectionStatus !== 'connected' && (
+                  <p role="status" className="text-xs text-[var(--ac-text-muted)]">
+                    {isAr
+                      ? 'أعد الاتصال بالمحرك قبل إعادة المحاولة.'
+                      : 'Reconnect the engine before retrying.'}
+                  </p>
+                )}
+                <button
+                  type="button"
+                  onClick={() => { void refreshDiffs(); }}
+                  disabled={isLoading || connectionStatus !== 'connected'}
+                  className="mx-auto inline-flex min-h-11 items-center gap-2 rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-4 text-xs font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:cursor-wait disabled:opacity-50"
+                >
+                  <RefreshCw size={13} aria-hidden="true" className={cn(isLoading && 'animate-spin')} />
+                  {isLoading ? (isAr ? 'جارٍ إعادة المحاولة…' : 'Retrying…') : (isAr ? 'إعادة المحاولة' : 'Retry')}
+                </button>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -483,12 +601,12 @@ export function DiffViewer({
             <CheckCircle2 size={28} />
           </div>
           <h4 className="text-base font-bold text-[var(--ac-text)]">
-            {isAr ? 'شجرة العمل نظيفة (Working Tree Clean)' : 'Working Tree Clean'}
+            {isAr ? 'شجرة العمل نظيفة' : 'Working Tree Clean'}
           </h4>
           <p className="text-xs text-[var(--ac-text-muted)] mt-1 max-w-md">
             {isAr
               ? 'لا توجد تعديلات غير محفوظة أو ملفات معلقة في مستودع Git الحالي.'
-              : 'All working tree changes are committed. No unstaged or modified files in current workspace.'}
+            : 'All working tree changes are committed. No unstaged or modified files in the current workspace.'}
           </p>
           <div className="mt-4 flex items-center gap-2">
             <button
@@ -506,20 +624,27 @@ export function DiffViewer({
       {files.length > 0 && (
         <div className="flex-1 flex flex-col overflow-hidden">
           {/* File Tabs & Search */}
-          <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-[var(--ac-bg-sidebar)] border-b border-white/5">
+          <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-[var(--ac-bg-sidebar)] border-b border-[var(--ac-border-subtle)]">
             <div className="flex items-center gap-1 overflow-x-auto no-scrollbar flex-1">
               {filteredFiles.map((file, idx) => {
-                const isSelected = selectedFileIdx === idx;
+                const isSelected = currentSelectedFileIdx === idx;
                 const fileName = file.newPath.split(/[\\/]/).pop() || file.newPath;
                 return (
                   <button
                     key={file.newPath}
-                    onClick={() => setSelectedFileIdx(idx)}
+                    onClick={() => {
+                      setSelectedFileIdx(idx);
+                      setConfirmDiscardPath(null);
+                    }}
+                    title={file.newPath}
+                    aria-label={isAr
+                      ? `${file.newPath}، ${file.additions} إضافات، ${file.deletions} عمليات حذف`
+                      : `${file.newPath}, ${file.additions} additions, ${file.deletions} deletions`}
                     className={cn(
                       'flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-mono transition-all shrink-0 cursor-pointer',
                       isSelected
                         ? 'bg-[var(--ac-control-hover)] text-[var(--ac-text)] border border-[var(--ac-border-glow)] font-semibold shadow-sm'
-                        : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-white/5',
+                        : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)]',
                     )}
                   >
                     <FileCode
@@ -534,7 +659,11 @@ export function DiffViewer({
                     />
                     <span className="truncate max-w-[160px]">{fileName}</span>
                     {file.staged && (
-                      <span className="px-1 rounded bg-[var(--ac-success-bg)] text-[var(--ac-success)] text-[9px] font-bold">
+                      <span
+                        aria-label={isAr ? 'تغييرات مجهّزة' : 'Staged changes'}
+                        title={isAr ? 'تغييرات مجهّزة' : 'Staged changes'}
+                        className="px-1 rounded bg-[var(--ac-success-bg)] text-[var(--ac-success)] text-[9px] font-bold"
+                      >
                         S
                       </span>
                     )}
@@ -547,30 +676,71 @@ export function DiffViewer({
 
             {files.length > 3 && (
               <div className="relative w-44 shrink-0">
-                <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--ac-text-dim)]" />
+                <Search size={12} aria-hidden="true" className="absolute start-2.5 top-1/2 -translate-y-1/2 text-[var(--ac-text-dim)]" />
                 <input
+                  ref={fileFilterInputRef}
                   type="text"
                   aria-label={isAr ? 'تصفية الملفات' : 'Filter files'}
                   value={fileFilter}
-                  onChange={e => { setFileFilter(e.target.value); setSelectedFileIdx(0); }}
+                  onChange={e => {
+                    setFileFilter(e.target.value);
+                    setSelectedFileIdx(0);
+                    setConfirmDiscardPath(null);
+                  }}
                   placeholder={isAr ? 'تصفية الملفات...' : 'Filter files...'}
-                  className="w-full pl-7 pr-2 py-1 text-xs rounded-md bg-[var(--ac-bg-elevated)] border border-white/10 text-[var(--ac-text)] outline-none"
+                  className="w-full ps-7 pe-2 py-1 text-xs rounded-md bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] text-[var(--ac-text)] outline-none focus:border-[var(--ac-gold)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--ac-gold)]"
                 />
               </div>
             )}
+            {filteredFiles.length > 0 && (
+              <span aria-live="polite" className="shrink-0 text-[10px] tabular-nums text-[var(--ac-text-dim)]">
+                {isAr
+                  ? `${currentSelectedFileIdx + 1} من ${filteredFiles.length}`
+                  : `${currentSelectedFileIdx + 1} / ${filteredFiles.length}`}
+              </span>
+            )}
           </div>
+
+          {filteredFiles.length === 0 && fileFilter.trim() && (
+            <div role="status" className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-sm text-[var(--ac-text-muted)]">
+              <span>{isAr ? 'لا توجد ملفات تطابق عامل التصفية.' : 'No files match this filter.'}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setFileFilter('');
+                  setSelectedFileIdx(0);
+                  fileFilterInputRef.current?.focus({ preventScroll: true });
+                }}
+                className="min-h-11 rounded-lg border border-[var(--ac-border)] px-3 text-xs font-semibold text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)]"
+              >
+                {isAr ? 'مسح عامل التصفية' : 'Clear filter'}
+              </button>
+            </div>
+          )}
 
           {/* Active File Path Sub-header + Per-file Git Actions */}
           {activeFile && (
-            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-[var(--ac-bg-window)] border-b border-white/5 text-xs font-mono text-[var(--ac-text-muted)] shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-[var(--ac-bg-window)] border-b border-[var(--ac-border-subtle)] text-xs font-mono text-[var(--ac-text-muted)] shrink-0">
               <div className="flex items-center gap-2 truncate">
-                <span className="text-[var(--ac-text-dim)] uppercase text-[10px] px-1.5 py-0.5 rounded bg-black/40 border border-white/5">
-                  {activeFile.status}
+                <span className="text-[var(--ac-text-dim)] uppercase text-[10px] px-1.5 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border-subtle)]">
+                  {isAr ? ({ added: 'مضاف', deleted: 'محذوف', modified: 'معدّل', renamed: 'معاد تسميته', copied: 'منسوخ' } as Record<string, string>)[activeFile.status] ?? activeFile.status : activeFile.status}
                 </span>
-                <span className="text-[var(--ac-text)] truncate">{activeFile.newPath}</span>
+                {activeFile.staged && (
+                  <span className="rounded bg-[var(--ac-success-bg)] px-1.5 py-0.5 text-[10px] text-[var(--ac-success)]">
+                    {isAr ? 'مجهّز' : 'Staged'}
+                  </span>
+                )}
+                {activeFile.unstaged && (
+                  <span className="rounded bg-[var(--ac-warning-bg)] px-1.5 py-0.5 text-[10px] text-[var(--ac-warning)]">
+                    {isAr ? 'غير مجهّز' : 'Unstaged'}
+                  </span>
+                )}
+                <span className="text-[var(--ac-text)] truncate">
+                  {activeFile.oldPath !== activeFile.newPath ? activeFile.oldPath : activeFile.newPath}
+                </span>
                 {activeFile.oldPath !== activeFile.newPath && (
                   <>
-                    <ArrowRight className="w-3 h-3 text-zinc-600 shrink-0" />
+                    <ArrowRight className="w-3 h-3 text-[var(--ac-text-dim)] shrink-0" />
                     <span className="text-ac-gold font-semibold truncate">{activeFile.newPath}</span>
                   </>
                 )}
@@ -600,24 +770,42 @@ export function DiffViewer({
                 )}
 
                 {confirmDiscardPath === activeFile.newPath ? (
-                  <div className="flex items-center gap-1 bg-[var(--ac-danger-bg)] border border-[var(--ac-danger-border)] rounded-md px-2 py-0.5">
-                    <span className="text-[10px] text-[var(--ac-danger)]">{isAr ? 'تأكيد التراجع؟' : 'Discard?'}</span>
+                  <div
+                    role="group"
+                    aria-label={isAr ? `تأكيد تجاهل تغييرات ${activeFile.newPath}` : `Confirm discarding changes to ${activeFile.newPath}`}
+                    onKeyDown={event => {
+                      if (event.key === 'Escape') {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        cancelDiscardConfirmation();
+                      }
+                    }}
+                    className="flex flex-wrap items-center gap-1 bg-[var(--ac-danger-bg)] border border-[var(--ac-danger-border)] rounded-md px-2 py-1"
+                  >
+                    <span className="max-w-[12rem] [overflow-wrap:anywhere] text-[10px] text-[var(--ac-danger)]">
+                      {isAr ? `تجاهل تغييرات ${activeFile.newPath}؟` : `Discard changes to ${activeFile.newPath}?`}
+                    </span>
                     <button
+                      type="button"
+                      ref={discardConfirmRef}
                       onClick={() => runGitAction('discard', activeFile.newPath)}
                       disabled={gitBusy}
                       className="text-[10px] font-bold text-[var(--ac-danger)] hover:underline px-1"
                     >
-                      {isAr ? 'نعم' : 'Yes'}
+                      {isAr ? 'تجاهل التغييرات' : 'Discard changes'}
                     </button>
                     <button
-                      onClick={() => setConfirmDiscardPath(null)}
-                      className="text-[10px] text-[var(--ac-text-muted)] hover:text-white px-1"
+                      type="button"
+                      onClick={cancelDiscardConfirmation}
+                      className="text-[10px] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] px-1"
                     >
-                      {isAr ? 'لا' : 'No'}
+                      {isAr ? 'إلغاء' : 'Cancel'}
                     </button>
                   </div>
                 ) : (
                   <button
+                    ref={discardTriggerRef}
+                    type="button"
                     onClick={() => setConfirmDiscardPath(activeFile.newPath)}
                     disabled={gitBusy}
                     className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] bg-[var(--ac-danger-bg)] hover:brightness-110 text-[var(--ac-danger)] border border-[var(--ac-danger-border)] cursor-pointer disabled:opacity-40"
@@ -631,13 +819,20 @@ export function DiffViewer({
           )}
 
           {/* Diff Content View */}
-          <div
-            className="flex-1 overflow-auto p-2 font-mono text-xs leading-relaxed"
-            style={{ fontFamily: 'var(--ac-font-code)' }}
-            dir="ltr"
-          >
-            {viewMode === 'unified' ? (
-              <div className="divide-y divide-white/[0.02]">
+          {activeFile && (
+            <div
+              className="flex-1 overflow-auto p-2 font-mono text-xs leading-relaxed"
+              style={{ fontFamily: 'var(--ac-font-code)' }}
+              dir="ltr"
+            >
+            {parsedLines.length === 0 ? (
+              <div role="status" className="flex min-h-40 items-center justify-center p-6 text-center font-sans text-sm text-[var(--ac-text-muted)]">
+                {isAr
+                  ? 'لا يتوفر عرض نصي لهذا التغيير؛ قد يكون الملف ثنائيًا أو أن التغيير يقتصر على البيانات الوصفية.'
+                  : 'No text preview is available for this change. The file may be binary, or the change may only affect metadata.'}
+              </div>
+            ) : viewMode === 'unified' ? (
+              <div className="divide-y divide-[var(--ac-border-subtle)]">
                 {parsedLines.map((line, idx) => {
                   if (line.type === 'hunk') {
                     return (
@@ -658,16 +853,16 @@ export function DiffViewer({
                     <div
                       key={idx}
                       className={cn(
-                        'flex items-stretch hover:bg-white/[0.03] transition-colors group',
+                        'flex items-stretch hover:bg-[var(--ac-control)] transition-colors group',
                         isAdd && 'bg-[var(--ac-diff-add-bg)] border-l-2 border-[var(--ac-diff-add-text)] text-[var(--ac-diff-add-text)]',
                         isDel && 'bg-[var(--ac-diff-del-bg)] border-l-2 border-[var(--ac-diff-del-text)] text-[var(--ac-diff-del-text)]',
                         !isAdd && !isDel && 'text-[var(--ac-text)]',
                       )}
                     >
-                      <span className="w-10 shrink-0 text-right pr-2 text-zinc-600 select-none group-hover:text-[var(--ac-text-dim)] font-mono text-[11px]">
+                      <span className="w-10 shrink-0 text-right pr-2 text-[var(--ac-text-dim)] select-none group-hover:text-[var(--ac-text)] font-mono text-[11px]">
                         {line.oldNum ?? ''}
                       </span>
-                      <span className="w-10 shrink-0 text-right pr-2 text-zinc-600 select-none group-hover:text-[var(--ac-text-dim)] font-mono text-[11px] border-r border-white/5">
+                      <span className="w-10 shrink-0 text-right pr-2 text-[var(--ac-text-dim)] select-none group-hover:text-[var(--ac-text)] font-mono text-[11px] border-r border-[var(--ac-border-subtle)]">
                         {line.newNum ?? ''}
                       </span>
                       <span
@@ -675,7 +870,7 @@ export function DiffViewer({
                           'w-6 shrink-0 text-center select-none font-bold',
                           isAdd && 'text-[var(--ac-success)]',
                           isDel && 'text-[var(--ac-danger)]',
-                          !isAdd && !isDel && 'text-zinc-700',
+                          !isAdd && !isDel && 'text-[var(--ac-text-dim)]',
                         )}
                       >
                         {isAdd ? '+' : isDel ? '-' : ' '}
@@ -689,8 +884,8 @@ export function DiffViewer({
               </div>
             ) : (
               <div className="grid grid-cols-2 gap-2 h-full">
-                <div className="border border-white/5 rounded bg-[var(--ac-bg-code)] overflow-auto divide-y divide-white/[0.02]">
-                  <div className="px-3 py-1 bg-[var(--ac-bg-surface)] text-[var(--ac-text-muted)] text-[11px] font-semibold border-b border-white/5 sticky top-0 z-10">
+                <div className="border border-[var(--ac-border-subtle)] rounded bg-[var(--ac-bg-code)] overflow-auto divide-y divide-[var(--ac-border-subtle)]">
+                  <div className="px-3 py-1 bg-[var(--ac-bg-surface)] text-[var(--ac-text-muted)] text-[11px] font-semibold border-b border-[var(--ac-border-subtle)] sticky top-0 z-10">
                     Original (Base)
                   </div>
                   {parsedLines
@@ -699,12 +894,12 @@ export function DiffViewer({
                       <div
                         key={idx}
                         className={cn(
-                          'flex items-stretch hover:bg-white/[0.02]',
+                          'flex items-stretch hover:bg-[var(--ac-control)]',
                           line.type === 'del' && 'bg-[var(--ac-diff-del-bg)] text-[var(--ac-diff-del-text)] border-l-2 border-[var(--ac-diff-del-text)]',
                           line.type === 'hunk' && 'bg-[var(--ac-bg-code)] text-[var(--ac-info)] text-[10px]',
                         )}
                       >
-                        <span className="w-9 shrink-0 text-right pr-2 text-zinc-600 select-none text-[11px] border-r border-white/5">
+                        <span className="w-9 shrink-0 text-right pr-2 text-[var(--ac-text-dim)] select-none text-[11px] border-r border-[var(--ac-border-subtle)]">
                           {line.oldNum ?? ' '}
                         </span>
                         <span className="w-5 text-center text-[var(--ac-danger)] select-none">
@@ -717,8 +912,8 @@ export function DiffViewer({
                     ))}
                 </div>
 
-                <div className="border border-white/5 rounded bg-[var(--ac-bg-code)] overflow-auto divide-y divide-white/[0.02]">
-                  <div className="px-3 py-1 bg-[var(--ac-bg-surface)] text-[var(--ac-text-muted)] text-[11px] font-semibold border-b border-white/5 sticky top-0 z-10">
+                <div className="border border-[var(--ac-border-subtle)] rounded bg-[var(--ac-bg-code)] overflow-auto divide-y divide-[var(--ac-border-subtle)]">
+                  <div className="px-3 py-1 bg-[var(--ac-bg-surface)] text-[var(--ac-text-muted)] text-[11px] font-semibold border-b border-[var(--ac-border-subtle)] sticky top-0 z-10">
                     Working Tree (Modified)
                   </div>
                   {parsedLines
@@ -727,12 +922,12 @@ export function DiffViewer({
                       <div
                         key={idx}
                         className={cn(
-                          'flex items-stretch hover:bg-white/[0.02]',
+                          'flex items-stretch hover:bg-[var(--ac-control)]',
                           line.type === 'add' && 'bg-[var(--ac-diff-add-bg)] text-[var(--ac-diff-add-text)] border-l-2 border-[var(--ac-diff-add-text)]',
                           line.type === 'hunk' && 'bg-[var(--ac-bg-code)] text-[var(--ac-info)] text-[10px]',
                         )}
                       >
-                        <span className="w-9 shrink-0 text-right pr-2 text-zinc-600 select-none text-[11px] border-r border-white/5">
+                        <span className="w-9 shrink-0 text-right pr-2 text-[var(--ac-text-dim)] select-none text-[11px] border-r border-[var(--ac-border-subtle)]">
                           {line.newNum ?? ' '}
                         </span>
                         <span className="w-5 text-center text-[var(--ac-success)] select-none">
@@ -746,7 +941,8 @@ export function DiffViewer({
                 </div>
               </div>
             )}
-          </div>
+            </div>
+          )}
         </div>
       )}
     </div>

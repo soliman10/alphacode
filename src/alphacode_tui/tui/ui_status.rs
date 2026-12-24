@@ -31,7 +31,9 @@ pub(crate) fn calculate_input_lines(input: &str, line_width: usize) -> usize {
 }
 
 pub(super) fn shorten_model_name(model: &str) -> String {
-    if let Some(name) = crate::alphacode_provider_metadata::internal_model_display_name(model) {
+    if let Some(name) =
+        crate::alphacode_app_core::agent::free_pool_rotation::canonical_model_display_name(model)
+    {
         return name.to_string();
     }
     // The status line already fits or drops segments to suit the viewport.
@@ -70,7 +72,7 @@ pub fn format_status_for_debug(app: &dyn TuiState) -> String {
                 "Idle".to_string()
             }
         }
-        ProcessingStatus::Sending => "\u{25cf} Working/thinking...".to_string(),
+        ProcessingStatus::Sending => "\u{25cf} Working...".to_string(),
         ProcessingStatus::Connecting(ref phase) => format!("\u{25cb} {}...", phase),
         ProcessingStatus::Thinking(_start) => {
             let elapsed = app.elapsed().map(|d| d.as_secs_f32()).unwrap_or(0.0);
@@ -78,10 +80,10 @@ pub fn format_status_for_debug(app: &dyn TuiState) -> String {
         }
         ProcessingStatus::Streaming => {
             let (input, output) = app.streaming_tokens();
-            format!("\u{25b6} Streaming (\u{2191}{} \u{2193}{})", input, output)
+            format!("\u{25b6} Responding (\u{2191}{} \u{2193}{})", input, output)
         }
         ProcessingStatus::WaitingForNetwork { ref listener } => {
-            format!("\u{25cc} Waiting for network to retry ({})", listener)
+            format!("\u{25cc} Waiting for network (retrying via {})", listener)
         }
         ProcessingStatus::RunningTool(ref name) => {
             if name == "batch"
@@ -139,12 +141,18 @@ fn format_context_fragment(tokens: Option<u64>, context_limit: Option<usize>) ->
         return None;
     }
     match context_limit {
-        Some(limit) if limit > 0 => {
-            let pct = ((input as f64 / limit as f64) * 100.0).round() as u64;
-            Some(format!("ctx={}%", pct.min(999)))
-        }
+        Some(limit) if limit > 0 => Some(format!("ctx={}", format_context_percent(input, limit))),
         _ if input < 1000 => Some(format!("ctx={input}")),
         _ => Some(format!("ctx={}k", input / 1000)),
+    }
+}
+
+pub(super) fn format_context_percent(input: u64, limit: usize) -> String {
+    let pct = ((input as f64 / limit as f64) * 100.0).round() as u64;
+    if pct > 999 {
+        ">999%".to_string()
+    } else {
+        format!("{pct}%")
     }
 }
 
@@ -262,6 +270,12 @@ mod tests {
             Some(84_000),
         );
         assert!(s.contains("ctx=42%"), "got: {}", s);
+    }
+
+    #[test]
+    fn build_status_summary_marks_extreme_context_overage_without_clamping_it_to_999() {
+        assert_eq!(format_context_percent(2_000_000, 200_000), ">999%");
+        assert_eq!(format_context_percent(1_998_000, 200_000), "999%");
     }
 
     #[test]

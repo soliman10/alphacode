@@ -88,7 +88,8 @@ pub use selection::{
 };
 
 use crate::alphacode_message_types::{
-    ContentBlock, Message, Role, StreamEvent, ToolDefinition, messages_with_dynamic_system_context,
+    ContentBlock, Message, Role, StreamEvent, ToolDefinition,
+    messages_with_dynamic_system_context_cow,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -132,7 +133,7 @@ pub trait Provider: Send + Sync {
         system_dynamic: &str,
         resume_session_id: Option<&str>,
     ) -> Result<EventStream> {
-        let dynamic_messages = messages_with_dynamic_system_context(messages, system_dynamic);
+        let dynamic_messages = messages_with_dynamic_system_context_cow(messages, system_dynamic);
         self.complete(&dynamic_messages, tools, system_static, resume_session_id)
             .await
     }
@@ -245,6 +246,15 @@ pub trait Provider: Send + Sync {
     /// List known providers for a model (OpenRouter-style @provider autocomplete).
     fn available_providers_for_model(&self, _model: &str) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Memory-only variant of [`Provider::available_providers_for_model`] for
+    /// per-keystroke autocomplete. Implementations must not read disk caches or
+    /// schedule network refreshes. The default delegates to the regular method
+    /// so simple/custom providers keep working; production providers with
+    /// disk-backed lookups override this.
+    fn available_providers_for_model_in_memory(&self, model: &str) -> Vec<String> {
+        self.available_providers_for_model(model)
     }
 
     /// Provider details for model picker: Vec<(provider_name, detail_string)>.
@@ -547,13 +557,30 @@ pub trait Provider: Send + Sync {
 
         let response = self.complete(&messages, &[], system, None).await?;
         let mut result = String::new();
+        let mut stop_reason: Option<String> = None;
         tokio::pin!(response);
 
         while let Some(event) = response.next().await {
             match event {
                 Ok(StreamEvent::TextDelta(text)) => result.push_str(&text),
+                Ok(StreamEvent::MessageEnd {
+                    stop_reason: reason,
+                }) => stop_reason = reason,
                 Ok(_) => {}
                 Err(err) => return Err(err),
+            }
+        }
+
+        // A refusal or content-filter ending is not an answer. Returning its
+        // text as success let callers install it as a title or compaction
+        // summary and lose the original context.
+        if let Some(reason) = stop_reason {
+            let lower = reason.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "refusal" | "content_filter" | "safety" | "blocked" | "error"
+            ) {
+                anyhow::bail!("provider ended the completion with stop reason '{reason}'");
             }
         }
 

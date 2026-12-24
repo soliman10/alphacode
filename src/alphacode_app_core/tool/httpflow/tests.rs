@@ -47,6 +47,44 @@ fn ordinary_application_forbidden_response_is_not_mislabeled_as_bot_protection()
     ));
 }
 
+#[tokio::test]
+async fn explicit_edge_denial_is_labeled_as_ambiguous_control_evidence() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/probe", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 2048];
+        let _ = socket.read(&mut request).await.unwrap();
+        let body = "Request blocked";
+        let response = format!(
+            "HTTP/1.1 403 Forbidden\r\ncf-ray: fixture-ray\r\ncf-mitigated: challenge\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    });
+    let tool = HttpFlowTool::new();
+    let ctx = ToolContext {
+        session_id: "edge-denial-fixture".into(),
+        message_id: "m".into(),
+        tool_call_id: "c".into(),
+        working_dir: None,
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: super::super::ToolExecutionMode::Direct,
+    };
+    let output = tool.execute(json!({"url": url}), ctx).await.unwrap();
+    assert!(output.output.contains("access_control_observation"));
+    assert!(
+        output
+            .output
+            .contains("Cloudflare mitigation headers were present")
+    );
+    assert!(output.output.contains("status alone does not prove which"));
+    server.await.unwrap();
+}
+
 #[test]
 fn generic_just_a_moment_copy_is_not_a_bot_challenge() {
     let headers = HashMap::new();
@@ -55,6 +93,56 @@ fn generic_just_a_moment_copy_is_not_a_bot_challenge() {
         200,
         "<html><body>Just a moment while your report loads.</body></html>",
         &headers,
+    ));
+}
+
+#[test]
+fn challenge_phrase_quoted_by_json_or_docs_is_not_a_bot_challenge() {
+    // Tier-2 phrases are gated on the document being able to be an
+    // interstitial: a JSON payload or a text/markdown document quoting
+    // the phrase is content, not a challenge.
+    let phrase = "checking your browser";
+    for content_type in [
+        "application/json",
+        "application/json; charset=utf-8",
+        "text/plain",
+        "text/markdown",
+    ] {
+        let headers = HashMap::from([("content-type".to_string(), content_type.to_string())]);
+        assert!(
+            !HttpFlowTool::detect_bot_protection(
+                200,
+                &format!("{{\"message\":\"{phrase} before continuing\"}}"),
+                &headers,
+            ),
+            "phrase quoted as {content_type} flagged"
+        );
+    }
+    // No content type and no markup: a bare phrase is not enough either.
+    assert!(!HttpFlowTool::detect_bot_protection(
+        200,
+        &format!("{{\"message\":\"{phrase}\"}}"),
+        &HashMap::new(),
+    ));
+}
+
+#[test]
+fn challenge_phrase_in_an_html_document_is_a_bot_challenge() {
+    let body = "<html><head><title>Wait</title></head>\
+                <body>Checking your browser before accessing the site.</body></html>";
+    // HTML-ish content type passes the gate (parameters and case aside).
+    for content_type in ["text/html", "text/html; charset=utf-8", "Text/HTML"] {
+        let headers = HashMap::from([("Content-Type".to_string(), content_type.to_string())]);
+        assert!(
+            HttpFlowTool::detect_bot_protection(200, body, &headers),
+            "html challenge as {content_type} missed"
+        );
+    }
+    // No content type, but markup present: still an interstitial shape.
+    assert!(HttpFlowTool::detect_bot_protection(
+        403,
+        body,
+        &HashMap::new()
     ));
 }
 
@@ -708,8 +796,18 @@ async fn import_cookies_rejects_unsafe_or_missing_input() {
         execution_mode: super::super::ToolExecutionMode::Direct,
     };
     let base = json!({"action": "import_cookies", "url": "https://fixture.example/app"});
-    // No cookie source at all.
-    assert!(tool.execute(base.clone(), context()).await.is_err());
+    // A capture with no cookies is a valid no-op, not a malformed tool call.
+    let output = tool.execute(base.clone(), context()).await.unwrap();
+    assert!(output.output.contains("Imported 0 cookie(s)"));
+    // An explicitly supplied empty capture is valid and clears the jar.
+    let mut empty_list = base.clone();
+    empty_list["import_cookies"] = json!([]);
+    let output = tool.execute(empty_list, context()).await.unwrap();
+    assert!(output.output.contains("Imported 0 cookie(s)"));
+    let mut empty_header = base.clone();
+    empty_header["cookie_header"] = json!(" ; ");
+    let output = tool.execute(empty_header, context()).await.unwrap();
+    assert!(output.output.contains("Imported 0 cookie(s)"));
     // A name that would corrupt the hand-built Cookie header.
     let mut bad_name = base.clone();
     bad_name["cookie_header"] = json!("bad name=value");
@@ -756,7 +854,7 @@ fn test_status_text() {
 #[test]
 fn test_truncate_body() {
     assert_eq!(truncate_body("hello", 10), "hello");
-    assert!(truncate_body("hello world", 5).contains("truncated"));
+    assert_eq!(truncate_body("hello world", 5), "...\n\n"[..5]);
 }
 
 #[test]
@@ -769,9 +867,9 @@ fn test_strip_style_script() {
     assert!(stripped.contains("hello"));
     assert!(stripped.contains("world"));
     assert!(!stripped.contains("color:red"));
-    assert!(!stripped.contains("var x = 1;"));
+    assert!(stripped.contains("excerpt: var x = 1;"));
     assert!(stripped.contains("[stripped <style> block: 15 chars removed]"));
-    assert!(stripped.contains("[stripped <script> block: 10 chars removed]"));
+    assert!(stripped.contains("[stripped <script> block: 10 chars removed; excerpt:"));
     // Case-insensitive tags, attributes on the open tag, unclosed tail.
     let mixed = "<STYLE type=\"text/css\">a{}</STYLE>keep<SCRIPT src=\"x.js\">";
     let stripped = strip_style_script(mixed);
@@ -796,7 +894,7 @@ fn test_parse_cookies() {
         "session=abc123; Path=/; HttpOnly".parse().unwrap(),
     );
     let cookies = HttpFlowTool::parse_cookies_from_headers(&headers);
-    assert_eq!(cookies.get("session"), Some(&"abc123".to_string()));
+    assert_eq!(cookies.0.get("session"), Some(&"abc123".to_string()));
 }
 
 #[test]
@@ -1085,4 +1183,131 @@ async fn session_transition_requires_a_credential_on_the_previous_request() {
         .is_none(),
         "the baseline request itself must have been credentialed"
     );
+}
+
+#[test]
+fn strip_style_script_single_pass_equivalence_fixtures() {
+    // Case-insensitive tags, attributes, and interleaved text.
+    assert_eq!(
+        strip_style_script("a<SCRIPT src=\"x.js\">var m=1;</ScRiPt>b"),
+        "a\n[stripped <script> block: 8 chars removed; excerpt: var m=1; — raw:true for the full body]\nb"
+    );
+    assert_eq!(
+        strip_style_script("a<style type=\"text/css\">.x{}</STYLE>b"),
+        "a\n[stripped <style> block: 4 chars removed]\nb"
+    );
+    // Unclosed block is cut at the body end; unclosed open tag likewise.
+    assert_eq!(
+        strip_style_script("keep<script>never closed"),
+        "keep\n[stripped <script> block: 12 chars removed; excerpt: never closed — raw:true for the full body]\n"
+    );
+    assert_eq!(
+        strip_style_script("keep<script src=\"x\""),
+        "keep\n[stripped <script> block: unclosed]\n"
+    );
+    // A close tag for the other element does not end the block, and a
+    // nested-looking open tag inside content is content, not a new block.
+    let nested = strip_style_script("<script>a</style>b<script>c</script>tail");
+    assert!(nested.ends_with("tail"), "{nested}");
+    assert_eq!(nested.matches("[stripped <script> block:").count(), 1);
+    // Non-ASCII text around blocks survives byte-exact.
+    assert_eq!(
+        strip_style_script("héllo→<style>.x{}</style>wörld"),
+        "héllo→\n[stripped <style> block: 4 chars removed]\nwörld"
+    );
+    // No blocks: identity, including stray angle brackets.
+    assert_eq!(
+        strip_style_script("1 < 2 and <b>bold</b>"),
+        "1 < 2 and <b>bold</b>"
+    );
+    assert_eq!(strip_style_script(""), "");
+}
+
+#[test]
+fn strip_style_script_many_small_blocks() {
+    // The quadratic shape: thousands of small blocks in one body. Every
+    // block is stripped, every text run kept, in order.
+    let mut body = String::new();
+    for i in 0..2_000 {
+        body.push_str(&format!("t{i}<script>s{i}</script>"));
+    }
+    body.push_str("end");
+    let stripped = strip_style_script(&body);
+    assert!(stripped.contains("excerpt: s1999"));
+    assert!(stripped.starts_with("t0\n[stripped <script> block:"));
+    assert!(stripped.contains("t1999\n[stripped <script> block:"));
+    assert!(stripped.ends_with("end"));
+    assert_eq!(stripped.matches("[stripped <script> block:").count(), 2_000);
+}
+
+#[test]
+fn redirect_chain_budget_is_total_not_per_hop() {
+    use std::time::{Duration, Instant};
+    // Default / zero / cap semantics preserved.
+    assert_eq!(request_timeout_budget(None), Duration::from_secs(60));
+    assert_eq!(request_timeout_budget(Some(0)), Duration::from_secs(60));
+    assert_eq!(request_timeout_budget(Some(30)), Duration::from_secs(30));
+    assert_eq!(
+        request_timeout_budget(Some(9_999)),
+        Duration::from_secs(120)
+    );
+
+    // Hop shares shrink against one deadline and exhaust exactly at it:
+    // ten hops cannot each spend the full budget.
+    let start = Instant::now();
+    let deadline = start + request_timeout_budget(Some(120));
+    assert_eq!(
+        remaining_budget(deadline, start + Duration::from_secs(119)),
+        Some(Duration::from_secs(1))
+    );
+    assert_eq!(remaining_budget(deadline, deadline), None);
+    assert_eq!(
+        remaining_budget(deadline, deadline + Duration::from_secs(600)),
+        None
+    );
+}
+
+#[test]
+fn header_lines_keep_duplicates_and_cookie_attributes_redacted() {
+    let lines = format_response_header_lines(
+        [
+            (
+                "set-cookie".to_string(),
+                "sid=secret-value; Path=/; Secure; HttpOnly; SameSite=Lax".to_string(),
+            ),
+            ("set-cookie".to_string(), "pref=dark; Path=/".to_string()),
+            (
+                "content-security-policy".to_string(),
+                "default-src 'self'".to_string(),
+            ),
+            (
+                "access-control-allow-origin".to_string(),
+                "https://app.example".to_string(),
+            ),
+            ("x-custom".to_string(), "one".to_string()),
+            ("x-custom".to_string(), "two".to_string()),
+        ]
+        .into_iter(),
+    );
+    assert_eq!(lines.len(), 6);
+    assert!(lines[0].contains("sid=<redacted sha256:"), "{}", lines[0]);
+    assert!(
+        lines[0].contains("Secure; HttpOnly; SameSite=Lax"),
+        "{}",
+        lines[0]
+    );
+    assert!(!lines[0].contains("secret-value"), "{}", lines[0]);
+    assert!(
+        lines[1].starts_with("set-cookie: pref=<redacted"),
+        "{}",
+        lines[1]
+    );
+    assert!(lines[2].contains("content-security-policy"), "{}", lines[2]);
+    assert!(
+        lines[3].contains("access-control-allow-origin"),
+        "{}",
+        lines[3]
+    );
+    assert_eq!(lines[4], "x-custom: one");
+    assert_eq!(lines[5], "x-custom: two");
 }

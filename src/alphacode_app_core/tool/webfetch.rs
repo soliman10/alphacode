@@ -9,13 +9,15 @@ use std::time::Duration;
 const MAX_SIZE: usize = 5 * 1024 * 1024; // 5MB
 /// Cap on the text handed back to the model. Full pages routinely exceed 150 KB
 /// (~40k tokens) which is rarely worth the context budget.
-const MAX_OUTPUT_CHARS: usize = 30_000;
+const MAX_OUTPUT_BYTES: usize = 30_000;
 /// Links whose target exceeds this length are rendered as their anchor text
 /// only. Long URLs are typically encoded payloads (pre-filled editors, tracking
 /// parameters, data URIs) whose cost far exceeds their navigational value.
 const MAX_URL_CHARS: usize = 300;
 const DEFAULT_TIMEOUT: u64 = 30;
 const MAX_TIMEOUT: u64 = 120;
+const DNS_SAFETY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_DNS_SAFETY_CHECKS: usize = 8;
 /// Redirect hops followed by hand, each one re-checked against the SSRF guard.
 const MAX_REDIRECTS: usize = 5;
 
@@ -73,19 +75,23 @@ fn parse_ip_literal(host: &str) -> Option<std::net::IpAddr> {
 /// Parse the pre-IPv6 numeric forms: `a`, `a.b`, `a.b.c`, `a.b.c.d`, each part
 /// decimal / hex (`0x..`) / octal (leading `0`).
 fn parse_legacy_dotted(s: &str) -> Option<std::net::IpAddr> {
-    let parts: Vec<&str> = s.split('.').collect();
-    if parts.is_empty() || parts.len() > 4 {
-        return None;
+    let mut nums = [0u32; 4];
+    let mut len = 0;
+    for part in s.split('.') {
+        if len == nums.len() {
+            return None;
+        }
+        nums[len] = parse_octet(part)?;
+        len += 1;
     }
-    let mut nums: Vec<u32> = Vec::with_capacity(parts.len());
-    for p in &parts {
-        nums.push(parse_octet(p)?);
+    if len == 0 {
+        return None;
     }
     // `inet_aton(3)` semantics: the trailing part absorbs all remaining bytes,
     // big-endian. So `127.1` is `127.0.0.1`, not a right-aligned fill. Getting
     // this wrong matters — a mis-parsed loopback literal would be classified
     // "public" and let an SSRF straight through.
-    let octets = match nums.len() {
+    let octets = match len {
         // Whole 32-bit value: `2130706433` == 127.0.0.1
         1 => {
             // `parse_octet` already yields `u32`, and both of its parsers
@@ -124,14 +130,13 @@ fn parse_octet(p: &str) -> Option<u32> {
     if p.is_empty() {
         return None;
     }
-    let lower = p.to_ascii_lowercase();
-    if let Some(hex) = lower.strip_prefix("0x") {
+    if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
         return u32::from_str_radix(hex, 16).ok();
     }
-    if lower.len() > 1 && lower.starts_with('0') && lower.chars().all(|c| c.is_ascii_digit()) {
-        return u32::from_str_radix(&lower[1..], 8).ok();
+    if p.len() > 1 && p.starts_with('0') && p.bytes().all(|byte| byte.is_ascii_digit()) {
+        return u32::from_str_radix(&p[1..], 8).ok();
     }
-    lower.parse::<u32>().ok()
+    p.parse::<u32>().ok()
 }
 
 /// Whether an address is loopback, private, link-local, or unspecified —
@@ -188,6 +193,7 @@ fn is_loopback_addr(addr: std::net::IpAddr) -> bool {
 
 /// Check if a hostname resolves to a private/internal IP range.
 /// Used for SSRF protection to prevent fetching internal network resources.
+#[cfg(test)]
 fn is_private_ip(host: &str) -> bool {
     match parse_ip_literal(host) {
         Some(addr) => is_non_public_addr(addr),
@@ -199,33 +205,57 @@ fn is_private_ip(host: &str) -> bool {
 
 /// Resolve a hostname to every address the system would connect to.
 ///
-/// Returns `None` when resolution fails, so the caller can proceed rather
-/// than treating a transient DNS error as a security verdict. The async
-/// caller runs this on `tokio::spawn_blocking` because the resolver blocks.
-fn resolve_all_sync(host: &str) -> Option<Vec<std::net::IpAddr>> {
+/// Resolution failure is an error: the caller cannot safely establish that a
+/// hostname avoids private addresses when it has no complete DNS answer. The
+/// async caller runs this on `tokio::spawn_blocking` because the resolver blocks.
+fn resolve_all_sync(host: &str) -> Result<Vec<std::net::IpAddr>> {
     use std::net::ToSocketAddrs;
     let host = host.trim();
     if host.is_empty() {
-        return None;
+        anyhow::bail!("Blocked: URL has an empty host; DNS safety cannot be established.");
     }
     match (host, 0u16).to_socket_addrs() {
         Ok(iter) => {
             let addrs: Vec<std::net::IpAddr> = iter.map(|a| a.ip()).collect();
-            (!addrs.is_empty()).then_some(addrs)
+            if addrs.is_empty() {
+                anyhow::bail!(
+                    "Could not resolve `{host}` to verify it is not an internal address."
+                );
+            }
+            Ok(addrs)
         }
-        Err(_) => None,
+        Err(error) => Err(error).with_context(|| {
+            format!("Could not resolve `{host}` to verify it is not an internal address")
+        }),
     }
 }
 
-async fn resolve_all(host: &str) -> Option<Vec<std::net::IpAddr>> {
+async fn resolve_all(host: &str) -> Result<Vec<std::net::IpAddr>> {
     let host = host.trim().to_string();
     if host.is_empty() {
-        return None;
+        anyhow::bail!("Blocked: URL has an empty host; DNS safety cannot be established.");
     }
-    tokio::task::spawn_blocking(move || resolve_all_sync(&host))
-        .await
-        .ok()
-        .flatten()
+    static DNS_SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let permit = DNS_SLOTS
+        .get_or_init(|| {
+            std::sync::Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_DNS_SAFETY_CHECKS,
+            ))
+        })
+        .clone()
+        .try_acquire_owned()
+        .context("DNS safety checks are at capacity; retry shortly")?;
+    tokio::time::timeout(
+        DNS_SAFETY_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            resolve_all_sync(&host)
+        }),
+    )
+    .await
+    .context("DNS safety check timed out")?
+    .context("DNS safety check worker failed")?
 }
 
 /// Markers that identify a specific vendor's anti-bot interstitial.
@@ -408,11 +438,13 @@ fn checked_url_host_with_policy(raw_url: &str, allow_loopback: bool) -> Result<S
             "Blocked: URL targets cloud metadata endpoint ({host}). Refusing SSRF request."
         ));
     }
-    if is_private_ip(&host) {
+    if let Some(addr) = parse_ip_literal(&host)
+        && is_non_public_addr(addr)
+    {
         // The user-directed exception covers a loopback *literal* too
         // (http://127.0.0.1:3000/ is how a local lab is addressed);
         // every other non-public literal stays blocked.
-        let loopback_literal = parse_ip_literal(&host).is_some_and(is_loopback_addr);
+        let loopback_literal = is_loopback_addr(addr);
         if !(allow_loopback && loopback_literal) {
             return Err(anyhow::anyhow!(
                 "Blocked: URL targets private network address ({host}). Refusing SSRF request."
@@ -448,9 +480,9 @@ fn check_resolved_addrs_with_policy(
 /// Refuse a target that points at loopback, RFC 1918 space, link-local, or a
 /// cloud metadata endpoint — as a literal *or* as whatever the name resolves to.
 ///
-/// Every production fetch threads the session-scoped `allow_loopback` decision
-/// through [`guard_target_with_policy`] (see the call sites in `run`), so this
-/// fixed-false variant is exercised only by the SSRF regression tests below.
+/// Production requests use [`guarded_client_for_target`], which applies the
+/// same policy and pins the transport to checked addresses. This fixed-false
+/// variant remains for the SSRF regression tests below.
 /// The expectation is conditional on `not(test)`: the plain lib build sees it as
 /// dead code under `-D warnings`, while the `--all-targets` build uses it and an
 /// unconditional `expect` would itself warn as unfulfilled.
@@ -478,7 +510,8 @@ pub(crate) async fn guard_target_with_policy(
     // which resolve to loopback and both of which the resolver connects to
     // without complaint. Checking the *string* only was the gap that made the
     // guard decorative.
-    if let Some(addrs) = resolve_all(&host).await {
+    if parse_ip_literal(&host).is_none() {
+        let addrs = resolve_all(&host).await?;
         check_resolved_addrs_with_policy(&host, &addrs, allow_loopback)?;
     }
     Ok(raw_url.to_string())
@@ -487,12 +520,12 @@ pub(crate) async fn guard_target_with_policy(
 /// Synchronous form of [`guard_target`] for callers that are not on an async
 /// runtime (the TUI's curl-based image download). Resolution runs inline;
 /// those callers already block on a subprocess, so the extra resolver call
-/// does not change their blocking profile. A name that fails to resolve is
-/// allowed through, exactly as in the async guard — the fetch itself will
-/// fail on its own.
+/// does not change their blocking profile. Resolution failures are refused
+/// because an unresolved hostname cannot be checked for internal addresses.
 pub(crate) fn guard_target_blocking(raw_url: &str) -> Result<String> {
     let host = checked_url_host(raw_url)?;
-    if let Some(addrs) = resolve_all_sync(&host) {
+    if parse_ip_literal(&host).is_none() {
+        let addrs = resolve_all_sync(&host)?;
         check_resolved_addrs(&host, &addrs)?;
     }
     Ok(raw_url.to_string())
@@ -529,6 +562,29 @@ fn redirect_downgrades_to_get(status: reqwest::StatusCode, method: &str) -> bool
     false
 }
 
+fn same_origin(left: &str, right: &str) -> bool {
+    let (Ok(left), Ok(right)) = (url::Url::parse(left), url::Url::parse(right)) else {
+        return false;
+    };
+    left.scheme() == right.scheme()
+        && left
+            .host_str()
+            .zip(right.host_str())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        && left.port_or_known_default() == right.port_or_known_default()
+}
+
+fn strip_cross_origin_credentials(params: &mut WebFetchInput) {
+    if let Some(headers) = params.headers.as_mut() {
+        headers.retain(|name, _| {
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "accept" | "accept-language" | "cache-control" | "content-type"
+            )
+        });
+    }
+}
+
 /// Returns `true` when `body` looks like an anti-bot challenge page rather
 /// than real content.
 ///
@@ -543,13 +599,17 @@ fn redirect_downgrades_to_get(status: reqwest::StatusCode, method: &str) -> bool
 /// heuristic, which requires both a small body and very little visible text —
 /// the profile of an interstitial and not of an article.
 ///
-/// The denial/captcha branch additionally requires the payload to be **HTML**.
-/// It used to key on the string `"access denied"` in any short body, which a
-/// target's own API response trips: `{"code":"access_denied"}` is a nine-word
-/// JSON document from a working endpoint, and matching it sent the fetch into
-/// the fallback-User-Agent ladder and stamped the result "retrieved after
-/// anti-bot challenge". A challenge page is markup; a JSON body is not.
-fn detect_anti_bot_page(body: &str) -> Option<&'static str> {
+/// The whole check additionally requires the payload to be a document that
+/// could be an interstitial: an HTML-ish content type, or no content type
+/// with markup present. It used to key on the string `"access denied"` in
+/// any short body, which a target's own API response trips:
+/// `{"code":"access_denied"}` is a nine-word JSON document from a working
+/// endpoint, and matching it sent the fetch into the fallback-User-Agent
+/// ladder and stamped the result "retrieved after anti-bot challenge". The
+/// vendor-marker branch had the same hole: a JSON or plain-text payload
+/// quoting a marker string is content, not a challenge. A challenge page
+/// is markup; a JSON body never is.
+fn detect_anti_bot_page(body: &str, content_type: Option<&str>) -> Option<&'static str> {
     let head = match body.get(..ANTIBOT_SCAN_BYTES) {
         Some(head) if body.len() > ANTIBOT_SCAN_BYTES => head,
         _ => body,
@@ -561,6 +621,11 @@ fn detect_anti_bot_page(body: &str) -> Option<&'static str> {
         _ => head,
     };
 
+    let low = head.to_ascii_lowercase();
+    if !anti_bot_document_gate(&low, content_type) {
+        return None;
+    }
+
     if cloudflare_markers()
         .iter()
         .chain(perimeterx_markers().iter())
@@ -570,22 +635,61 @@ fn detect_anti_bot_page(body: &str) -> Option<&'static str> {
     }
 
     // Generic "access denied" or captcha pages with minimal real content.
-    // Markup only: a JSON/plain-text body cannot be an interstitial, so a
-    // short API error must not be read as one.
-    let low = head.to_ascii_lowercase();
-    let markup = low.contains("<html")
-        || low.contains("<!doctype")
-        || low.contains("<head")
-        || low.contains("<body")
-        || low.contains("<title");
-    if markup
-        && (low.contains("access denied") || low.contains("captcha"))
+    // The gate above has already established markup/HTML, so a short API
+    // error cannot be read as one.
+    if (low.contains("access denied") || low.contains("captcha"))
         && body.len() < 50_000
         && body.split_whitespace().count() < 200
     {
         return Some("generic captcha/denial page");
     }
     None
+}
+
+/// Whether a response could be an HTML interstitial document.
+///
+/// An HTML-ish content type passes outright. A present non-HTML type
+/// (JSON, plain text, …) never does, however the body quotes a marker.
+/// With no content type at all, the scanned head itself must carry
+/// markup. `head_lower` is the caller's lowercased scan head.
+fn anti_bot_document_gate(head_lower: &str, content_type: Option<&str>) -> bool {
+    match content_type.map(str::trim) {
+        Some(value) if !value.is_empty() => {
+            let media_type = value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            matches!(media_type.as_str(), "text/html" | "application/xhtml+xml")
+        }
+        _ => [
+            "<html",
+            "<!doctype",
+            "<head",
+            "<body",
+            "<title",
+            "<script",
+            "<div",
+        ]
+        .iter()
+        .any(|marker| head_lower.contains(marker)),
+    }
+}
+
+/// The challenge verdict for one response, honouring `allow_challenge`:
+/// when the caller set it, detection is skipped entirely and the response
+/// stands as-is — no verdict, and therefore no fallback-User-Agent retry.
+fn anti_bot_challenge(
+    allow_challenge: bool,
+    header_reason: Option<&'static str>,
+    body: &str,
+    content_type: &str,
+) -> Option<&'static str> {
+    if allow_challenge {
+        return None;
+    }
+    header_reason.or_else(|| detect_anti_bot_page(body, Some(content_type)))
 }
 
 /// Header-only challenge signal, so an interstitial is recognised before the
@@ -595,7 +699,13 @@ fn detect_anti_bot_headers(headers: &reqwest::header::HeaderMap) -> Option<&'sta
         .get(reqwest::header::SERVER)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.to_ascii_lowercase().contains("cloudflare"));
-    if headers.contains_key("cf-mitigated") {
+    // Only the challenge value marks a mitigation; the header's mere
+    // presence (or any other value) rides on ordinary responses too.
+    if headers
+        .get("cf-mitigated")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("challenge"))
+    {
         return Some("Cloudflare challenge");
     }
     if headers.contains_key("cf-chl-bypass")
@@ -620,23 +730,29 @@ fn detect_anti_bot_headers(headers: &reqwest::header::HeaderMap) -> Option<&'sta
 
 pub struct WebFetchTool;
 
-/// Client for user-supplied fetches.
-///
-/// Redirects are deliberately **not** followed by the transport. The SSRF guard
-/// in [`guard_target`] validates the *initial* URL only, and reqwest's default
-/// policy (`limit(10)`) would carry a `302 Location:
-/// http://169.254.169.254/latest/meta-data/` straight past it — turning every
-/// guarded fetch into an open proxy to the cloud metadata service, and a
-/// browser-as-a-service endpoint for anything listening on loopback. Redirects
-/// are followed by hand in `execute`, re-validating every hop.
-fn fetch_client() -> Result<reqwest::Client> {
-    use std::sync::OnceLock;
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let client = reqwest::Client::builder()
+/// Build a client pinned to the exact DNS answers that passed the SSRF check.
+/// The hostname remains in the request URL for TLS SNI and the Host header;
+/// reqwest is prevented from resolving it again to a different address.
+pub(crate) async fn guarded_client_for_target(
+    raw_url: &str,
+    allow_loopback: bool,
+) -> Result<reqwest::Client> {
+    let host = checked_url_host_with_policy(raw_url, allow_loopback)?;
+    let addrs = if let Some(literal) = parse_ip_literal(&host) {
+        vec![literal]
+    } else {
+        resolve_all(&host).await?
+    };
+    check_resolved_addrs_with_policy(&host, &addrs, allow_loopback)?;
+    let socket_addrs: Vec<std::net::SocketAddr> = addrs
+        .into_iter()
+        .map(|addr| std::net::SocketAddr::new(addr, 0))
+        .collect();
+    let mut builder = reqwest::Client::builder()
         .user_agent(crate::alphacode_provider_core::ALPHACODE_USER_AGENT)
+        // A proxy would resolve the request host itself and bypass the pinned
+        // address that passed the SSRF check.
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(20))
         .tcp_keepalive(Some(Duration::from_secs(30)))
@@ -644,11 +760,13 @@ fn fetch_client() -> Result<reqwest::Client> {
         .http2_keep_alive_timeout(Duration::from_secs(20))
         .http2_keep_alive_while_idle(true)
         .pool_idle_timeout(Duration::from_secs(120))
-        .pool_max_idle_per_host(4)
+        .pool_max_idle_per_host(4);
+    if parse_ip_literal(&host).is_none() {
+        builder = builder.resolve_to_addrs(&host, &socket_addrs);
+    }
+    builder
         .build()
-        .context("webfetch could not initialize its redirect-safe HTTP client")?;
-    let _ = CLIENT.set(client.clone());
-    Ok(client)
+        .context("webfetch could not initialize its redirect-safe HTTP client")
 }
 
 impl WebFetchTool {
@@ -671,6 +789,18 @@ struct WebFetchInput {
     /// region is what keeps a 5 MB application shell from consuming the whole
     /// context budget for the 400 words it actually contains.
     selector: Option<String>,
+    /// Skip anti-bot detection and the fallback-User-Agent retry ladder
+    /// entirely; the first response stands as-is. Parity with httpflow's
+    /// `allow_challenge`, for endpoints known to quote challenge markers
+    /// or to be the challenge page under study.
+    allow_challenge: bool,
+}
+
+struct RequestOptions<'a> {
+    method: &'a str,
+    drop_body: bool,
+    user_agent: &'a str,
+    timeout: u64,
 }
 
 impl WebFetchInput {
@@ -725,6 +855,16 @@ impl WebFetchInput {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from),
+            // Accept `"true"` as well as `true`, like `timeout` above:
+            // string-coerced tool arguments are common enough that dropping
+            // the flag would silently re-enable the retry ladder.
+            allow_challenge: match get("allow_challenge") {
+                Some(Value::Bool(value)) => *value,
+                Some(Value::String(text)) => {
+                    matches!(text.trim().to_ascii_lowercase().as_str(), "true" | "1")
+                }
+                _ => false,
+            },
         }
     }
 }
@@ -832,7 +972,14 @@ impl Tool for WebFetchTool {
     fn description(&self) -> &str {
         "Fetch a URL as text, Markdown or HTML. Supports HTTP methods, custom headers \
          (including cookies/auth) and request bodies for pages, APIs and authorized testing. \
-         TLS certificate verification is always enabled."
+         TLS certificate verification is always enabled. Escape hatches: format='html' returns \
+         the raw body untouched (text/markdown strip script/style — a marker reflected inside \
+         a script block reads as absent unless format='html'); `allow_challenge:true` skips \
+         anti-bot challenge detection and the fallback User-Agent retry ladder, returning the \
+         first response as-is. Partial results are returned, not errored: any HTTP status \
+         (404/403/500) comes back with its body, and an oversized or interrupted body is cut \
+         short with an explicit truncation notice (absence past the cut is unknown, not a \
+         negative)."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -861,11 +1008,15 @@ impl Tool for WebFetchTool {
                 "format": {
                     "type": "string",
                     "enum": ["text", "markdown", "html"],
-                    "description": "Output format."
+                    "description": "Output format. html returns the raw body untouched (the raw escape hatch); text/markdown extract readable content and strip script/style blocks."
                 },
                 "selector": {
                     "type": "string",
                     "description": "Optional simple CSS selector (tag, #id, .class, or tag.class). When set, only the first matching element's content is extracted, so a large application shell can be reduced to its content region."
+                },
+                "allow_challenge": {
+                    "type": "boolean",
+                    "description": "Skip anti-bot challenge detection and the fallback User-Agent retry ladder; the first response is returned as-is. Use for endpoints known to quote challenge markers, or when the challenge page itself is the evidence."
                 },
                 "timeout": {
                     "type": "integer",
@@ -901,7 +1052,7 @@ impl Tool for WebFetchTool {
         // decoder. Each of those is a typo, not a user error, and each one
         // burned a whole turn.
         let requested = super::coerce_url_arg(&input, "webfetch")?;
-        let params = WebFetchInput::from_value(&input);
+        let mut params = WebFetchInput::from_value(&input);
         let normalized = normalize_target_url(&requested)?;
         // A loopback target the user explicitly declared in scope (their
         // own local lab) is in-scope, not SSRF: permit loopback for it.
@@ -909,7 +1060,10 @@ impl Tool for WebFetchTool {
         // never from the tool input — and every other non-public range
         // stays refused (see `guard_target_with_policy`).
         let allow_loopback = super::scope::is_user_directed(&ctx.session_id, &normalized);
-        let start_url = guard_target_with_policy(&normalized, allow_loopback).await?;
+        // Validate URL syntax before cache lookup. DNS safety and pinning happen
+        // together when the per-target client is built immediately before send.
+        checked_url_host_with_policy(&normalized, allow_loopback)?;
+        let start_url = normalized;
 
         // `0` means "unset", not "expire immediately": `Some(0).min(MAX)`
         // yields a zero Duration and every request fails at once.
@@ -917,8 +1071,17 @@ impl Tool for WebFetchTool {
             Some(0) | None => DEFAULT_TIMEOUT,
             Some(n) => n.min(MAX_TIMEOUT),
         };
-        let format = params.format.as_deref().unwrap_or("markdown");
-        let method = match params.method.as_deref().unwrap_or("GET") {
+        let format = params
+            .format
+            .clone()
+            .unwrap_or_else(|| "markdown".to_string());
+        let requested_method = params
+            .method
+            .as_deref()
+            .unwrap_or("GET")
+            .trim()
+            .to_ascii_uppercase();
+        let method = match requested_method.as_str() {
             m if ALLOWED_METHODS.contains(&m) => m.to_string(),
             other => {
                 return Err(anyhow::anyhow!(
@@ -960,6 +1123,7 @@ impl Tool for WebFetchTool {
         // real number: it was hard-coded to 0, so every redirected fetch reported
         // "followed 0 redirect(s)" while having followed several.
         let mut hops_followed = 0usize;
+        let mut current_allow_loopback = allow_loopback;
         for hop in 0..=MAX_REDIRECTS {
             match self
                 .attempt(
@@ -969,6 +1133,7 @@ impl Tool for WebFetchTool {
                     drop_body,
                     timeout,
                     hops_followed,
+                    current_allow_loopback,
                 )
                 .await?
             {
@@ -978,7 +1143,7 @@ impl Tool for WebFetchTool {
                     }
                     return Ok(ToolOutput::new(render_page_with_selector(
                         &page,
-                        format,
+                        &format,
                         &start_url,
                         params.selector.as_deref(),
                     ))
@@ -1001,13 +1166,24 @@ impl Tool for WebFetchTool {
                         .and_then(|base| base.join(&location).ok())
                         .map(|u| u.to_string())
                         .unwrap_or(location.clone());
+                    let crosses_origin = !same_origin(&current_url, &next);
+                    let drops_body = redirect_downgrades_to_get(status, &method);
+                    if crosses_origin && !drops_body && !drop_body && params.body.is_some() {
+                        anyhow::bail!(
+                            "Refusing cross-origin redirect from {current_url} to {next}: this status preserves the request body. Fetch the destination directly if that transfer is intended."
+                        );
+                    }
+                    if crosses_origin {
+                        strip_cross_origin_credentials(&mut params);
+                    }
                     // Re-run the full guard on every hop. This is the check the
                     // transport's own redirect handling used to skip. The
                     // loopback allowance is re-derived for the hop's own URL:
                     // a redirect away from the user-directed target does not
                     // inherit it.
                     let hop_allow_loopback = super::scope::is_user_directed(&ctx.session_id, &next);
-                    current_url = guard_target_with_policy(&next, hop_allow_loopback).await?;
+                    checked_url_host_with_policy(&next, hop_allow_loopback)?;
+                    current_url = next;
                     // SSRF-clean is not in-scope. A hop out to another origin is
                     // the cheapest way for an allowed request to leave the
                     // engagement, so it is re-checked against the session policy.
@@ -1018,8 +1194,9 @@ impl Tool for WebFetchTool {
                         &current_url,
                     )
                     .map_err(anyhow::Error::msg)?;
+                    current_allow_loopback = hop_allow_loopback;
                     hops_followed += 1;
-                    if redirect_downgrades_to_get(status, &method) {
+                    if drops_body {
                         method = "GET".to_string();
                         drop_body = true;
                     }
@@ -1049,9 +1226,10 @@ impl WebFetchTool {
         drop_body: bool,
         timeout: u64,
         hops: usize,
+        allow_loopback: bool,
     ) -> Result<Attempt> {
         let mut last_err: Option<anyhow::Error> = None;
-        let client = fetch_client()?;
+        let client = guarded_client_for_target(url, allow_loopback).await?;
 
         for (attempt, &ua) in USER_AGENTS.iter().enumerate() {
             let custom_user_agent = params.headers.as_ref().and_then(|headers| {
@@ -1063,7 +1241,17 @@ impl WebFetchTool {
             let user_agent = custom_user_agent
                 .unwrap_or_else(|| crate::alphacode_provider_core::with_alphacode_brand(ua));
             let request = self
-                .build_request(url, params, method, drop_body, &user_agent, timeout)
+                .build_request(
+                    &client,
+                    url,
+                    params,
+                    RequestOptions {
+                        method,
+                        drop_body,
+                        user_agent: &user_agent,
+                        timeout,
+                    },
+                )
                 .context("failed to build webfetch request")?;
 
             let response = if attempt == 0 {
@@ -1160,25 +1348,37 @@ impl WebFetchTool {
                 .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
                 .collect();
 
-            // Check declared content length before spending the bandwidth.
-            if let Some(len) = response.content_length()
-                && len as usize > MAX_SIZE
-            {
-                return Err(anyhow::anyhow!(
-                    "Response too large: {} bytes (max {} bytes)",
-                    len,
-                    MAX_SIZE
-                ));
-            }
+            // An oversized declared length is a partial result, not a
+            // tool failure: the streaming read below already caps at
+            // MAX_SIZE and flags the cut, so the caller gets the head
+            // of the body (often the whole evidence) with an explicit
+            // truncation notice instead of an error and no body at all.
 
             // An interstitial can be recognised from its headers alone, before
-            // the body is transferred.
-            let header_reason = detect_anti_bot_headers(&headers);
+            // the body is transferred. `allow_challenge` skips detection
+            // entirely: the first response stands, no retry ladder.
+            let header_reason = if params.allow_challenge {
+                None
+            } else {
+                detect_anti_bot_headers(&headers)
+            };
             let mut body_bytes = Vec::with_capacity(64 * 1024);
             let mut truncated = false;
+            let mut stream_error: Option<String> = None;
             let mut stream = response.bytes_stream();
             while let Some(chunk) = stream.next().await {
-                let chunk = chunk?;
+                // A mid-body transport failure must not discard the
+                // bytes already received: return them as a partial
+                // result with the interruption named, exactly like
+                // the size cap below.
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(error) => {
+                        stream_error = Some(error.to_string());
+                        truncated = true;
+                        break;
+                    }
+                };
                 let remaining = MAX_SIZE.saturating_sub(body_bytes.len());
                 if chunk.len() > remaining {
                     body_bytes.extend_from_slice(&chunk[..remaining]);
@@ -1189,7 +1389,13 @@ impl WebFetchTool {
             }
 
             let mut body = String::from_utf8_lossy(&body_bytes).into_owned();
-            if truncated {
+            if let Some(error) = &stream_error {
+                body.push_str(&format!(
+                    "...\n\n(body interrupted after {} bytes: {error}; \
+                     absence past this point is unknown, not a negative)",
+                    body_bytes.len()
+                ));
+            } else if truncated {
                 body.push_str(&format!(
                     "...\n\n(truncated, showing first {} bytes)",
                     MAX_SIZE
@@ -1198,7 +1404,9 @@ impl WebFetchTool {
 
             // Anti-bot detection: if the page looks like a challenge and we
             // have more User-Agents to try, retry silently.
-            let challenge = header_reason.or_else(|| detect_anti_bot_page(&body));
+            // `allow_challenge` skips this and the ladder with it.
+            let challenge =
+                anti_bot_challenge(params.allow_challenge, header_reason, &body, &content_type);
             if let Some(reason) = challenge
                 && attempt + 1 < USER_AGENTS.len()
             {
@@ -1230,17 +1438,21 @@ impl WebFetchTool {
 
     fn build_request(
         &self,
+        client: &reqwest::Client,
         url: &str,
         params: &WebFetchInput,
-        method: &str,
-        drop_body: bool,
-        user_agent: &str,
-        timeout: u64,
+        options: RequestOptions<'_>,
     ) -> Result<reqwest::Request> {
+        let RequestOptions {
+            method,
+            drop_body,
+            user_agent,
+            timeout,
+        } = options;
         let method_ = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|_| anyhow::anyhow!("unsupported HTTP method `{method}`"))?;
         let bodyless = drop_body || matches!(method_, reqwest::Method::GET | reqwest::Method::HEAD);
-        let mut builder = fetch_client()?
+        let mut builder = client
             .request(method_, url)
             .header(reqwest::header::USER_AGENT, user_agent)
             .timeout(Duration::from_secs(timeout));
@@ -1446,16 +1658,16 @@ fn detect_spa_shell(html: &str, extracted_len: usize) -> Option<String> {
 /// Truncate at a char boundary, preferring to cut at the last newline so the tail
 /// is not a half-formed line.
 pub(crate) fn truncate_output(output: String) -> (String, bool) {
-    if output.len() <= MAX_OUTPUT_CHARS {
+    if output.len() <= MAX_OUTPUT_BYTES {
         return (output, false);
     }
-    let mut cut = MAX_OUTPUT_CHARS;
+    let mut cut = MAX_OUTPUT_BYTES;
     while cut > 0 && !output.is_char_boundary(cut) {
         cut -= 1;
     }
     let slice = &output[..cut];
     let cut = match slice.rfind('\n') {
-        Some(nl) if nl > MAX_OUTPUT_CHARS / 2 => nl,
+        Some(nl) if nl > MAX_OUTPUT_BYTES / 2 => nl,
         _ => cut,
     };
     (output[..cut].to_string(), true)
@@ -2486,7 +2698,7 @@ mod tests {
             "<html><body><p>Find the ray id in your render settings.</p></body></html>",
         ] {
             assert_eq!(
-                detect_anti_bot_page(prose),
+                detect_anti_bot_page(prose, None),
                 None,
                 "false positive on ordinary prose: {prose}"
             );
@@ -2505,7 +2717,7 @@ mod tests {
             "access denied",
         ] {
             assert_eq!(
-                detect_anti_bot_page(api_error),
+                detect_anti_bot_page(api_error, Some("application/json")),
                 None,
                 "JSON/plain error misread as a challenge page: {api_error}"
             );
@@ -2513,7 +2725,8 @@ mod tests {
         // The genuine HTML interstitial for the same words is still caught.
         assert!(
             detect_anti_bot_page(
-                "<html><head><title>Access denied</title></head><body>Access denied</body></html>"
+                "<html><head><title>Access denied</title></head><body>Access denied</body></html>",
+                Some("text/html"),
             )
             .is_some()
         );
@@ -2527,12 +2740,12 @@ mod tests {
             "<html><body>Please verify you are human</body></html>",
         ] {
             assert!(
-                detect_anti_bot_page(challenge).is_some(),
+                detect_anti_bot_page(challenge, None).is_some(),
                 "missed a real challenge page: {challenge}"
             );
         }
         // A small denial page still trips the minimal-content heuristic.
-        assert!(detect_anti_bot_page("<html><body>Access denied</body></html>").is_some());
+        assert!(detect_anti_bot_page("<html><body>Access denied</body></html>", None).is_some());
     }
 
     #[test]
@@ -2540,10 +2753,102 @@ mod tests {
         // The scan window can land mid-codepoint; that must not panic and must
         // not stop a marker placed after the window from being ignored.
         let mut body = "é".repeat(ANTIBOT_SCAN_BYTES);
-        assert_eq!(detect_anti_bot_page(&body), None);
+        assert_eq!(detect_anti_bot_page(&body, Some("text/html")), None);
         body.push_str("<div id='cf-browser-verification'>x</div>");
         // The marker is past the 16 KB window, so it is not scanned.
-        assert_eq!(detect_anti_bot_page(&body), None);
+        assert_eq!(detect_anti_bot_page(&body, Some("text/html")), None);
+    }
+
+    #[test]
+    fn anti_bot_vendor_markers_require_an_interstitial_document() {
+        // A vendor marker quoted by a JSON or plain-text payload is
+        // content, not a challenge: the marker branch is gated on an
+        // HTML-ish content type, or absent type with markup present.
+        let quoted = "{\"note\":\"cf-browser-verification checking your browser\"}";
+        for content_type in [
+            Some("application/json"),
+            Some("application/json; charset=utf-8"),
+            Some("text/plain"),
+            None,
+        ] {
+            assert_eq!(
+                detect_anti_bot_page(quoted, content_type),
+                None,
+                "quoted marker flagged for {content_type:?}"
+            );
+        }
+        // The same marker in an HTML document still flags, with an
+        // explicit HTML type or with markup and no type at all.
+        let page = "<html><body><div id='cf-browser-verification'>x</div></body></html>";
+        assert!(detect_anti_bot_page(page, Some("text/html; charset=utf-8")).is_some());
+        assert!(detect_anti_bot_page(page, None).is_some());
+        assert!(detect_anti_bot_page(page, Some("")).is_some());
+        // JSON never interstitials, even when the string carries markup.
+        assert_eq!(
+            detect_anti_bot_page(
+                "{\"html\":\"<html><body>access denied captcha</body></html>\"}",
+                Some("application/json"),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn anti_bot_header_requires_the_challenge_value() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("cf-mitigated", "other".parse().unwrap());
+        assert_eq!(detect_anti_bot_headers(&headers), None);
+
+        headers.insert("cf-mitigated", "challenge".parse().unwrap());
+        assert!(detect_anti_bot_headers(&headers).is_some());
+
+        headers.insert("cf-mitigated", " Challenge ".parse().unwrap());
+        assert!(detect_anti_bot_headers(&headers).is_some());
+    }
+
+    #[test]
+    fn allow_challenge_skips_detection_and_parses_tolerantly() {
+        let page = "<html><body>checking your browser</body></html>";
+        // Without the flag the verdict fires; with it, neither the header
+        // signal nor the body scan produces one (so no retry ladder).
+        assert!(anti_bot_challenge(false, None, page, "text/html").is_some());
+        assert_eq!(anti_bot_challenge(true, None, page, "text/html"), None);
+        assert_eq!(
+            anti_bot_challenge(true, Some("challenge"), page, "text/html"),
+            None
+        );
+
+        for (input, expected) in [
+            (json!({"allow_challenge": true}), true),
+            (json!({"allow_challenge": "true"}), true),
+            (json!({"allow_challenge": false}), false),
+            (json!({"allow_challenge": "false"}), false),
+            (json!({}), false),
+        ] {
+            assert_eq!(
+                WebFetchInput::from_value(&input).allow_challenge,
+                expected,
+                "{input}"
+            );
+        }
+
+        let schema = WebFetchTool::new().parameters_schema();
+        assert!(
+            schema["properties"].get("allow_challenge").is_some(),
+            "{schema}"
+        );
+        // All three escape hatches must be in the description the
+        // model reads: raw body (format='html'), allow_challenge,
+        // and partial (error-status/truncated) return.
+        let tool = WebFetchTool::new();
+        let description = tool.description();
+        for term in [
+            "format='html'",
+            "allow_challenge:true",
+            "Partial results are returned",
+        ] {
+            assert!(description.contains(term), "description missing {term}");
+        }
     }
 
     #[test]
@@ -2618,10 +2923,10 @@ mod tests {
 
     #[test]
     fn caps_output_length() {
-        let long = "line of text\n".repeat(MAX_OUTPUT_CHARS);
+        let long = "line of text\n".repeat(MAX_OUTPUT_BYTES);
         let (out, truncated) = truncate_output(long);
         assert!(truncated);
-        assert!(out.len() <= MAX_OUTPUT_CHARS);
+        assert!(out.len() <= MAX_OUTPUT_BYTES);
     }
 
     #[test]
@@ -2634,7 +2939,7 @@ mod tests {
     #[test]
     fn truncation_respects_char_boundaries() {
         // Multi-byte chars straddling the cut must not panic or corrupt output.
-        let long = "é".repeat(MAX_OUTPUT_CHARS);
+        let long = "é".repeat(MAX_OUTPUT_BYTES);
         let (out, truncated) = truncate_output(long);
         assert!(truncated);
         assert!(out.chars().all(|c| c == 'é'));

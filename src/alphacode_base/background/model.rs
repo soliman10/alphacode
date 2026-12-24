@@ -36,29 +36,29 @@ pub(super) fn ensure_task_dir(dir: &std::path::Path) {
             .mode(0o700)
             .create(dir)
         {
-            tracing::warn!(
+            crate::alphacode_logging::warn(&format!(
                 "Failed to create background task dir {}: {}",
                 dir.display(),
                 error
-            );
+            ));
             return;
         }
         if let Err(error) = crate::alphacode_core::fs::set_directory_permissions_owner_only(dir) {
-            tracing::warn!(
+            crate::alphacode_logging::warn(&format!(
                 "Failed to restrict background task dir {} to owner-only: {}",
                 dir.display(),
                 error
-            );
+            ));
         }
     }
     #[cfg(not(unix))]
     {
         if let Err(error) = std::fs::create_dir_all(dir) {
-            tracing::warn!(
+            crate::alphacode_logging::warn(&format!(
                 "Failed to create background task dir {}: {}",
                 dir.display(),
                 error
-            );
+            ));
         }
     }
 }
@@ -283,6 +283,10 @@ pub(super) struct RunningTask {
     pub(super) started_at_rfc3339: String,
     pub(super) delivery_flags: watch::Sender<(bool, bool)>,
     pub(super) handle: JoinHandle<Result<TaskResult>>,
+    /// Sends a cancellation reason to an adopted task wrapper so it can abort
+    /// and await its underlying tool future before finishing. Tasks spawned
+    /// directly by the manager own their work future and use `None`.
+    pub(super) cancel: Option<tokio::sync::oneshot::Sender<String>>,
     /// Live mirror of an adopted task's output so far, fed by the
     /// producer while the task runs. The output *file* is written only
     /// at completion; without this, `output()` has nothing to serve for

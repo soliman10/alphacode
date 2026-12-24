@@ -76,6 +76,41 @@ fn reload_interrupted_tool_result(tc: &ToolCall, elapsed_secs: f64) -> (String, 
     )
 }
 
+/// Overall budget for opening a provider stream (auth, catalog, dedup and
+/// admission-gate waits plus the response-header wait, across any internal
+/// attempts the provider makes before returning a stream).
+///
+/// Deliberately generous and distinct from the retry policy: the admission
+/// gate queue is unbounded, so queued swarm work can legitimately wait far
+/// longer than one header budget. Four times the longest single provider
+/// wait (header budget vs effort-scaled idle budget) plus ten minutes
+/// bounds a truly wedged open without killing queued work. Override with
+/// `ALPHACODE_STREAM_OPEN_DEADLINE_SECS` (0 disables).
+fn stream_open_deadline() -> Option<Duration> {
+    if let Ok(raw) = std::env::var("ALPHACODE_STREAM_OPEN_DEADLINE_SECS")
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        return (secs > 0).then(|| Duration::from_secs(secs));
+    }
+    let header_wait = Duration::from_secs(
+        crate::config::config()
+            .provider
+            .stream_response_header_timeout_secs
+            .max(1),
+    );
+    Some(compute_stream_open_deadline(
+        header_wait,
+        crate::alphacode_base::provider::max_stream_idle_timeout(),
+    ))
+}
+
+fn compute_stream_open_deadline(header_wait: Duration, max_idle_wait: Duration) -> Duration {
+    header_wait
+        .max(max_idle_wait)
+        .saturating_mul(4)
+        .saturating_add(Duration::from_secs(600))
+}
+
 impl Agent {
     /// Keep long provider cooldowns cancellable and visible to remote stall
     /// guards without issuing a request before the provider's deadline.
@@ -162,6 +197,17 @@ impl Agent {
         // change. Rebuilding them on every iteration wastes CPU and produces
         // identical bytes that the provider's KV cache already ignores.
         let mut node_stack_observed = false;
+        let mut node_stack_scan = super::turn_execution::ObservedNodeStackScan::default();
+        // A trivial greeting turn advertises zero tools and skips the
+        // capability brief (mirroring compact context, where trivial
+        // chat already selects no tools). Selection is per-turn and
+        // `tool_definitions` is never called for it, so an empty set
+        // cannot poison the locked snapshot for later real requests.
+        // If the model still emits a tool call, the continuation check
+        // below restores tools and the brief for the next iteration.
+        let mut trivial_chat_turn =
+            super::turn_execution::trivial_chat_without_tool_continuation(&self.session.messages);
+        let mut turn_start_message_count = self.session.messages.len();
         let mut cached_static_prompt: Option<(
             std::sync::Arc<crate::prompt::SplitSystemPrompt>,
             crate::prompt::PromptTier,
@@ -170,6 +216,8 @@ impl Agent {
         let mut cached_tool_tokens: Option<usize> = None;
         let mut cached_capability_names: Option<Vec<String>> = None;
         let mut cached_capability_brief: Option<String> = None;
+        let mut cached_request_dynamic_prompt: Option<String> = None;
+        let mut cached_kv_hashes = KvCacheStaticHashes::default();
         let open_mission = self.open_mission();
         let mut ctf_continuations = std::collections::HashSet::new();
         let mut iteration_count: u32 = 0;
@@ -217,6 +265,9 @@ impl Agent {
                 cached_tools = None;
                 cached_tool_tokens = None;
                 cached_capability_brief = None;
+                cached_request_dynamic_prompt = None;
+                node_stack_scan.reset();
+                turn_start_message_count = self.session.messages.len();
                 logging::info(&format!(
                     "Context compacted ({}{})",
                     event.trigger,
@@ -244,29 +295,62 @@ impl Agent {
                 cached_tools = None;
                 cached_tool_tokens = None;
                 cached_capability_brief = None;
+                cached_request_dynamic_prompt = None;
             }
-            if !node_stack_observed && super::prompting::observed_node_stack(&self.session.messages)
+            if trivial_chat_turn
+                && self.session.messages
+                    [turn_start_message_count.min(self.session.messages.len())..]
+                    .iter()
+                    .any(|message| {
+                        message.content.iter().any(|block| {
+                            matches!(
+                                block,
+                                ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
+                            )
+                        })
+                    })
             {
+                // A tool continuation is pending after all: restore the
+                // full tool set and capability brief from here on.
+                trivial_chat_turn = false;
+                cached_tools = None;
+                cached_tool_tokens = None;
+                cached_capability_brief = None;
+                cached_request_dynamic_prompt = None;
+            }
+            if !node_stack_observed && node_stack_scan.check(&self.session.messages) {
                 node_stack_observed = true;
                 cached_static_prompt = None;
                 cached_tools = None;
                 cached_tool_tokens = None;
                 cached_capability_brief = None;
+                cached_request_dynamic_prompt = None;
+            }
+            if cached_tools.is_none() {
+                cached_capability_names = None;
+            }
+            if cached_capability_names.is_none() && !trivial_chat_turn {
+                cached_capability_names = Some(self.session_capability_names().await);
+            }
+            let capability_names = cached_capability_names.as_deref().unwrap_or_default();
+            if cached_tools.is_none() && trivial_chat_turn {
+                cached_tools = Some(Arc::new(Vec::new()));
             }
             if cached_tools.is_none() {
                 // Tool registry names and their policy-filtered capability
                 // list are stable with this per-turn tool snapshot. Resolve
                 // them once instead of taking the registry lock, cloning all
                 // names and sorting them again for every provider iteration.
-                cached_capability_names = None;
                 let definitions = self.tool_definitions().await;
                 let task =
                     super::prompting::latest_task_text(&self.session.messages).unwrap_or_default();
                 let mut selected = if self.uses_compact_context() {
                     let query = super::prompting::adaptive_tool_query(&task, node_stack_observed);
+                    let compact_definitions = self.compacted_tool_definitions(&definitions);
                     Arc::new(
-                        super::turn_execution::context_adaptive_tools_with_promotions(
+                        super::turn_execution::context_adaptive_tools_with_compact_promotions(
                             &definitions,
+                            &compact_definitions,
                             &query,
                             self.provider.context_window(),
                             &crate::tool::tool_help::promoted_tools(&self.session.id),
@@ -276,15 +360,12 @@ impl Agent {
                     definitions
                 };
                 self.include_task_browser(&mut selected, &task).await;
+                self.include_task_desktop(&mut selected, &task).await;
+                super::turn_execution::retain_available_tool_definitions(
+                    &mut selected,
+                    capability_names,
+                );
                 cached_tools = Some(selected);
-            }
-            if cached_capability_names.is_none() {
-                cached_capability_names = Some(self.session_capability_names().await);
-            }
-            let capability_names = cached_capability_names.as_deref().unwrap_or_default();
-            // Drop removed or newly restricted tools even while schemas are locked.
-            if let Some(cached) = cached_tools.as_mut() {
-                super::turn_execution::retain_available_tool_definitions(cached, capability_names);
             }
             // `cached_tools` is always populated by the block above; the
             // empty fallback replaces a panic with a tool-less iteration
@@ -312,15 +393,20 @@ impl Agent {
                 (sp, tier)
             };
             let capability_brief = cached_capability_brief.get_or_insert_with(|| {
-                crate::tool::capabilities::request_brief(
-                    capability_names,
-                    tools,
-                    self.uses_compact_context(),
-                    self.provider.handles_tools_internally(),
-                )
+                if trivial_chat_turn {
+                    String::new()
+                } else {
+                    crate::tool::capabilities::request_brief(
+                        capability_names,
+                        tools,
+                        self.uses_compact_context(),
+                        self.provider.handles_tools_internally(),
+                    )
+                }
             });
-            let request_dynamic_prompt =
-                format!("{}{}", split_prompt.dynamic_part, capability_brief);
+            let request_dynamic_prompt = cached_request_dynamic_prompt.get_or_insert_with(|| {
+                format!("{}{}", split_prompt.dynamic_part, capability_brief)
+            });
             self.log_prompt_prefix_accounting(
                 &split_prompt,
                 tools,
@@ -335,10 +421,10 @@ impl Agent {
             // false-positive violations every turn (prior turn's memory ≠ current history prefix).
             self.record_client_cache_request(&messages);
 
-            // `messages` now owns the provider-facing request snapshot. Do not
-            // retain the session's second, derived copy for the entire network
-            // wait and response stream.
-            self.session.release_provider_messages_cache();
+            // The session's derived transcript copy is deliberately kept:
+            // releasing it here forced the next iteration to re-derive
+            // every message body, defeating the active-tail cache. The
+            // retained tail is exactly what the next snapshot clones.
 
             let mut ephemeral_signature_messages = Vec::new();
 
@@ -347,6 +433,7 @@ impl Agent {
             // otherwise use the Arc directly to avoid cloning every message.
             let mut messages_with_memory_buf: Option<Vec<Message>> = None;
             let mut cache_signature_messages: Option<Vec<Message>> = None;
+            let mut persisted_memory_injected = false;
             if let Some(memory) = memory_pending.as_ref() {
                 let memory_count = memory.count.max(1);
                 let computed_age_ms = memory.computed_at.elapsed().as_millis() as u64;
@@ -367,17 +454,17 @@ impl Agent {
                 let (memory_msg, persisted) = self.prepare_memory_injection_message(memory);
                 if !persisted {
                     ephemeral_signature_messages.push(memory_msg.clone());
-                } else {
-                    // Build cache_signature_messages only when we have a persisted
-                    // memory msg to append; this defers the timestamp clone to the
-                    // one path that actually needs it.
-                    let mut csig = if crate::config::config().features.message_timestamps {
-                        Message::with_timestamps(&messages)
-                    } else {
-                        messages.iter().cloned().collect()
-                    };
+                } else if crate::config::config().features.message_timestamps {
+                    // Timestamps change the signature input, so retain a separate
+                    // timestamped copy only for this uncommon configuration.
+                    let mut csig = Message::with_timestamps(&messages);
                     csig.push(memory_msg.clone());
                     cache_signature_messages = Some(csig);
+                    persisted_memory_injected = true;
+                } else {
+                    // Without timestamps the provider-facing request already is
+                    // the cache-signature input; avoid cloning the whole history.
+                    persisted_memory_injected = true;
                 }
                 msgs.push(memory_msg);
                 messages_with_memory_buf = Some(msgs);
@@ -417,11 +504,26 @@ impl Agent {
             // When no memory was injected and timestamps are off, the original
             // messages slice suffices — no extra allocation.
             let _ = event_tx.send({
-                let csig_ref = cache_signature_messages.as_deref().unwrap_or(&messages);
+                let csig_ref =
+                    cache_signature_messages
+                        .as_deref()
+                        .unwrap_or(if persisted_memory_injected {
+                            messages_with_memory
+                        } else {
+                            &messages
+                        });
+                // Tools/system hashes are cached by Arc identity; only a
+                // changed tool set or static prompt re-serializes them.
+                let tools_hash_and_len = match cached_tools.as_ref() {
+                    Some(tools_arc) => cached_kv_hashes.tools_hash_and_len(tools_arc),
+                    None => stable_json_hash_and_len(tools),
+                };
+                let system_hash_and_chars = cached_kv_hashes.system_hash_and_chars(&split_prompt);
                 kv_cache_request_event(
                     csig_ref,
                     tools,
-                    &split_prompt.static_part,
+                    tools_hash_and_len,
+                    system_hash_and_chars,
                     &ephemeral_signature_messages,
                 )
             });
@@ -432,11 +534,18 @@ impl Agent {
             drop(ephemeral_signature_messages);
             let mut keepalive = stream_keepalive_ticker();
             let stream = {
+                let open_deadline = stream_open_deadline();
+                let mut open_deadline_sleep = std::pin::pin!(async move {
+                    match open_deadline {
+                        Some(deadline) => tokio::time::sleep(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                });
                 let mut complete_future = std::pin::pin!(provider.complete_split(
                     send_messages,
                     tools,
                     &split_prompt.static_part,
-                    &request_dynamic_prompt,
+                    request_dynamic_prompt.as_str(),
                     resume_session_id.as_deref(),
                 ));
                 loop {
@@ -449,6 +558,23 @@ impl Agent {
                                 "Graceful shutdown/cancel before API stream opened - stopping turn",
                             );
                             return Ok(());
+                        }
+                        _ = &mut open_deadline_sleep => {
+                            // The open wedged somewhere before a stream
+                            // existed (auth/catalog/dedup/gate/header), past
+                            // a budget sized to outlast legitimate queueing.
+                            // Fail with a clear, retryable-shaped error
+                            // instead of hanging the turn forever.
+                            let secs = open_deadline.map_or(0, |deadline| deadline.as_secs());
+                            logging::warn(&format!(
+                                "Provider stream did not open within {secs}s; aborting turn"
+                            ));
+                            return Err(anyhow::anyhow!(
+                                "Provider stream did not open within {secs} seconds \
+                                 (auth/catalog/admission/header wait exceeded the \
+                                 stream-open deadline; set \
+                                 ALPHACODE_STREAM_OPEN_DEADLINE_SECS to adjust)"
+                            ));
                         }
                         result = &mut complete_future => {
                             match result {
@@ -536,10 +662,12 @@ impl Agent {
             drop(messages);
             drop(split_prompt);
 
-            logging::info(&format!(
-                "API stream opened in {:.2}s",
-                api_start.elapsed().as_secs_f64()
-            ));
+            if logging::logging_enabled() {
+                logging::info(&format!(
+                    "API stream opened in {:.2}s",
+                    api_start.elapsed().as_secs_f64()
+                ));
+            }
             log_agent_provider_stream_lifecycle(
                 logging::LogLevel::Info,
                 self,

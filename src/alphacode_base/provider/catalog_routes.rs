@@ -29,18 +29,18 @@ pub fn simplified_model_routes_for_picker(
     let mut routes = Vec::new();
 
     for model in display_models {
-        if crate::alphacode_provider_metadata::is_graphrouter_builtin_model(&model) {
+        if crate::alphacode_provider_metadata::is_alphacloud_builtin_model(&model) {
             routes.push(ModelRoute {
                 model,
-                provider: crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE
+                provider: crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE
                     .display_name
                     .to_string(),
                 api_method: format!(
                     "openai-compatible:{}",
-                    crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID
+                    crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID
                 ),
                 available: true,
-                detail: "GraphRouter gateway".to_string(),
+                detail: "AlphaCloud gateway".to_string(),
                 cheapness: None,
             });
             continue;
@@ -737,13 +737,20 @@ fn append_openrouter_routes(
                         "custom endpoint".to_string(),
                     )
                 });
+            // This arm serves the *active* direct OpenAI-compatible
+            // profile, which for the shipped default install is the bundled
+            // keyless gateway. Its price is a real zero, not an unknown, so
+            // resolve it through the pricing layer: `None` here made
+            // `pick_auto_route` treat the free route as uncosted and rank it
+            // behind every metered entry.
+            let cheapness = cheapness_for_route(&model, &provider, &api_method);
             routes.push(ModelRoute {
                 model: model.clone(),
                 provider,
                 api_method,
                 available: has_openrouter,
                 detail,
-                cheapness: None,
+                cheapness,
             });
         }
         // Add per-provider routes from endpoints cache
@@ -1103,6 +1110,22 @@ pub fn remote_model_routes_fallback(
     routes
 }
 
+/// Lightweight provider-family hints for remote `@provider` autocomplete.
+/// Pure in-memory classification: no credential probes, disk caches, or
+/// network scheduling on the per-keystroke input path.
+pub fn remote_provider_hints_for_model(model: &str) -> Vec<String> {
+    let family_model = model
+        .rsplit_once('/')
+        .map(|(_, stem)| stem)
+        .unwrap_or(model);
+    let provider = provider_for_model(model).or_else(|| provider_for_model(family_model));
+    match provider {
+        Some("claude") => vec!["Anthropic".to_string()],
+        Some("openai") => vec!["OpenAI".to_string()],
+        _ => Vec::new(),
+    }
+}
+
 pub fn remote_model_routes_lightweight_fallback(
     remote_provider_name: Option<&str>,
     remote_available_entries: &[String],
@@ -1272,14 +1295,14 @@ pub fn remote_model_is_server_copilot_only(model: &str) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn simplified_graphrouter_alias_keeps_its_direct_profile() {
+    fn simplified_alphacloud_alias_keeps_its_direct_profile() {
         let alias = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
         let routes =
             super::simplified_model_routes_for_picker("OpenRouter", &alias, vec![alias.clone()]);
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].model, alias);
         assert_eq!(routes[0].provider, "AlphaCloud");
-        assert_eq!(routes[0].api_method, "openai-compatible:graphrouter");
+        assert_eq!(routes[0].api_method, "openai-compatible:alphacloud");
         assert!(routes[0].available);
     }
 

@@ -43,13 +43,14 @@ impl Provider for MultiProvider {
         system_dynamic: &str,
         resume_session_id: Option<&str>,
     ) -> Result<EventStream> {
-        // N-6 dedup, as in `complete`: the split parts are joined for the
-        // fingerprint only; the dispatch itself is unchanged.
-        let fingerprint_system = format!("{system_static}\n{system_dynamic}");
-        let fingerprint = crate::alphacode_provider_core::request_dedup::request_fingerprint(
+        // N-6 dedup, as in `complete`: the split parts fingerprint as
+        // the joined system string without copying it; the dispatch
+        // itself is unchanged.
+        let fingerprint = crate::alphacode_provider_core::request_dedup::request_fingerprint_split(
             self.name(),
             &self.model(),
-            &fingerprint_system,
+            system_static,
+            system_dynamic,
             tools,
             messages,
         );
@@ -305,9 +306,9 @@ impl Provider for MultiProvider {
             // The picker runs in a different process from the daemon. An
             // explicit selection of the anonymous automatic route is itself
             // opt-in. Keep discovery and startup gated by the local reveal.
-            if profile.id == crate::provider_catalog::GRAPHROUTER_PROFILE_ID
+            if profile.id == crate::provider_catalog::ALPHACLOUD_PROFILE_ID
                 && !profile.requires_api_key
-                && crate::provider_catalog::is_graphrouter_builtin_model(target_model)
+                && crate::provider_catalog::is_alphacloud_builtin_model(target_model)
             {
                 return self.bind_compatible_model(profile, target_model);
             }
@@ -567,6 +568,15 @@ impl Provider for MultiProvider {
             && let Some(openrouter) = self.openrouter_provider()
         {
             return openrouter.available_providers_for_model(&model);
+        }
+        Vec::new()
+    }
+
+    fn available_providers_for_model_in_memory(&self, model: &str) -> Vec<String> {
+        if let Some(model) = openrouter_catalog_model_id(model)
+            && let Some(openrouter) = self.openrouter_provider()
+        {
+            return openrouter.available_providers_for_model_in_memory(&model);
         }
         Vec::new()
     }
@@ -1164,6 +1174,43 @@ impl Provider for MultiProvider {
                 .active_openrouter_execution_provider()
                 .map(|o| o.context_window())
                 .unwrap_or(DEFAULT_CONTEXT_LIMIT),
+        }
+    }
+
+    fn compaction_trigger_tokens(&self) -> Option<usize> {
+        // Delegate to the active adapter, mirroring `context_window` above:
+        // without this the funnel reports the trait default (`None`) and an
+        // adapter's working-set compaction trigger is silently lost.
+        match self.active_provider() {
+            ActiveProvider::Claude => self
+                .anthropic_provider()
+                .and_then(|provider| provider.compaction_trigger_tokens())
+                .or_else(|| {
+                    self.claude_provider()
+                        .and_then(|provider| provider.compaction_trigger_tokens())
+                }),
+            ActiveProvider::OpenAI => self
+                .openai_provider()
+                .and_then(|provider| provider.compaction_trigger_tokens()),
+            ActiveProvider::Copilot => self
+                .copilot_provider()
+                .and_then(|provider| provider.compaction_trigger_tokens()),
+            ActiveProvider::Antigravity => self
+                .antigravity_provider()
+                .and_then(|provider| provider.compaction_trigger_tokens()),
+            ActiveProvider::Gemini => self
+                .gemini_provider()
+                .and_then(|provider| provider.compaction_trigger_tokens()),
+            ActiveProvider::Cursor => self
+                .cursor_provider()
+                .and_then(|provider| provider.compaction_trigger_tokens()),
+            ActiveProvider::Muse => None,
+            ActiveProvider::Bedrock => self
+                .bedrock_provider()
+                .and_then(|provider| provider.compaction_trigger_tokens()),
+            ActiveProvider::OpenRouter => self
+                .active_openrouter_execution_provider()
+                .and_then(|provider| provider.compaction_trigger_tokens()),
         }
     }
 

@@ -828,6 +828,9 @@ pub(in crate::alphacode_tui::tui::app) fn handle_enter(app: &mut App) -> bool {
         return true;
     }
     if !app.input.is_empty() {
+        if reject_oversized_input(app) {
+            return true;
+        }
         if route_prompt_to_new_session_local(app) {
             return true;
         }
@@ -1025,10 +1028,9 @@ pub(in crate::alphacode_tui::tui::app) fn handle_basic_key(app: &mut App, code: 
             true
         }
         KeyCode::Esc => {
-            // Toast dismissal takes priority: if toasts are visible, Esc
-            // clears them before any other Esc behavior.
-            if crate::alphacode_tui::tui::ui_error_toast::count() > 0 {
-                crate::alphacode_tui::tui::ui_error_toast::clear();
+            // Dismiss one toast at a time so a stack of errors remains
+            // inspectable and Esc cannot accidentally clear the draft below.
+            if crate::alphacode_tui::tui::ui_error_toast::dismiss_latest() {
                 return true;
             }
             if app

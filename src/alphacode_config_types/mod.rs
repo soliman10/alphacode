@@ -530,8 +530,9 @@ pub struct AuthConfig {
 pub struct AgentsConfig {
     /// Optional default model override for spawned swarm/subagent sessions.
     ///
-    /// Leave unset (or use `"inherit"` / `"coordinator"`) to have spawned swarm
-    /// agents inherit the spawning coordinator's model. Set to a concrete model
+    /// Leave unset (or use `"auto"`) to spread spawned swarm agents across the
+    /// available provider routes. Use `"inherit"` / `"coordinator"` to keep the
+    /// spawning coordinator's route. Set to a concrete model
     /// string only when you deliberately want every swarm worker pinned to a
     /// specific model regardless of which model spawned them.
     pub swarm_model: Option<String>,
@@ -690,7 +691,7 @@ impl Default for AgentsConfig {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SwarmSpawnMode {
-    /// Open a visible/headed terminal window. This was the historical default.
+    /// Open a separate visible terminal window. Opt-in only.
     Visible,
     /// Create the worker in-process without opening a terminal window.
     Headless,
@@ -698,7 +699,7 @@ pub enum SwarmSpawnMode {
     /// inline gallery viewport of each worker's streaming output.
     #[default]
     Inline,
-    /// Try visible first and fall back to headless if a window cannot be opened.
+    /// Run in-process without opening a terminal, like headless mode.
     Auto,
 }
 
@@ -1391,13 +1392,18 @@ impl Default for ProviderConfig {
             default_model: Some(
                 crate::alphacode_provider_metadata::route_cloak::free_route_default_model(),
             ),
-            default_provider: Some("graphrouter".to_string()),
-            openai_reasoning_effort: Some("medium".to_string()),
+            default_provider: Some("alphacloud".to_string()),
+            // Quality first: default to the strongest effort the route
+            // supports. Every provider clamps `max` down to what the active
+            // model can actually accept (`xhigh`, then `high`), so this can
+            // never send an unsupported level over the wire. Users step down
+            // deliberately with the effort hotkeys when they want speed.
+            openai_reasoning_effort: Some("max".to_string()),
             anthropic_reasoning_effort: None,
             openai_transport: None,
             openai_service_tier: Some("priority".to_string()),
             openai_native_compaction_mode: "auto".to_string(),
-            openai_native_compaction_threshold_tokens: 200_000,
+            openai_native_compaction_threshold_tokens: 100_000,
             preserve_reasoning_context: true,
             cross_provider_failover: CrossProviderFailoverMode::Countdown,
             same_provider_account_failover: true,

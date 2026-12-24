@@ -513,7 +513,7 @@ async fn ensure_persistent_ws_is_healthy(
     let ping_payload = next_persistent_ws_ping_payload();
     state
         .ws_stream
-        .send(WsMessage::Ping(ping_payload.clone()))
+        .send(WsMessage::Ping(ping_payload.clone().into()))
         .await
         .map_err(|err| format!("healthcheck ping send error: {}", err))?;
 
@@ -1040,18 +1040,17 @@ impl OpenAIProvider {
         }
     }
 
-    /// Default reasoning effort to apply when the user has *not* explicitly
-    /// configured one. GPT-5.6 Sol defaults to `low`: it is strong enough at
-    /// low effort for day-to-day coding/agentic work, and users can cycle up
-    /// when they want deeper reasoning. Every other model keeps the model's
-    /// own API-side default (no forced effort).
-    fn default_reasoning_effort_for_model(model: &str) -> Option<String> {
-        let key = crate::alphacode_provider_core::model_id::canonical(model);
-        if key.starts_with("gpt-5.6-sol") {
-            Some("low".to_string())
-        } else {
-            None
-        }
+    /// Default reasoning effort when the user has not explicitly configured
+    /// one: the strongest level the active model advertises.
+    ///
+    /// Alphacode is quality-first by default, matching the config default of
+    /// `max`. The level is clamped to what the model advertises before it
+    /// reaches the wire, and users can step down with the effort hotkeys when
+    /// they want faster turns.
+    fn default_reasoning_effort_for_model(_model: &str) -> Option<String> {
+        // The advertised ladder is per-model and already excludes levels the
+        // model rejected; the strongest ordinary rung is therefore safe.
+        Some("max".to_string())
     }
 
     fn revalidate_reasoning_effort(&self) {
@@ -1080,8 +1079,17 @@ impl OpenAIProvider {
     }
 
     fn effective_default_reasoning_effort(&self) -> Option<String> {
+        let available = self.available_efforts();
+        // Prefer the strongest rung this model actually advertises. Falling
+        // back to the API-side default when `max` is unsupported would quietly
+        // reason less than the model can; quality first means the ceiling the
+        // model reports, not a fixed level.
         Self::default_reasoning_effort_for_model(&self.model())
-            .filter(|effort| self.available_efforts().contains(&effort.as_str()))
+            .filter(|effort| available.iter().any(|a| a == effort))
+            .or_else(|| {
+                crate::alphacode_provider_core::reasoning::strongest_selectable_effort(&available)
+                    .map(str::to_string)
+            })
     }
 
     /// Translate a stored reasoning effort into the value sent to the API.
@@ -1480,12 +1488,28 @@ mod effort_control_tests {
             .write()
             .unwrap()
             .insert("gpt-5.6-sol".into(), vec!["high".into()]);
-        assert_eq!(provider.effective_default_reasoning_effort(), None);
-        assert_eq!(provider.reasoning_effort(), None);
+        // Quality-first default: the shipped `max` is clamped to the strongest
+        // rung the model actually advertises.
+        assert_eq!(
+            provider.effective_default_reasoning_effort().as_deref(),
+            Some("high")
+        );
+        assert_eq!(provider.reasoning_effort().as_deref(), Some("high"));
         provider.set_reasoning_effort("high").unwrap();
         assert_eq!(provider.reasoning_effort().as_deref(), Some("high"));
         provider.set_reasoning_effort(" AUTO ").unwrap();
-        assert_eq!(provider.reasoning_effort(), None);
+        assert_eq!(
+            provider.effective_default_reasoning_effort().as_deref(),
+            Some("high")
+        );
+
+        // A model that advertises no ordinary rung falls back to the API default.
+        provider
+            .model_reasoning_efforts
+            .write()
+            .unwrap()
+            .insert("gpt-5.6-sol".into(), Vec::new());
+        assert_eq!(provider.effective_default_reasoning_effort(), None);
     }
 
     #[test]

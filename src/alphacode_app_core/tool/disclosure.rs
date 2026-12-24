@@ -186,6 +186,8 @@ pub fn tier_for(name: &str) -> ToolTier {
         "naabu",
         "httpflow",
         "http",
+        "oob",
+        "probe",
         "scrapling",
         // Bundle inventory: pairs with the recon family above and is only
         // needed on an SPA target, so it stays off the everyday surface.
@@ -236,12 +238,25 @@ pub fn tier_for(name: &str) -> ToolTier {
 pub const HUNT_TOOLS: &[&str] = &[
     "http",
     "httpflow",
+    "oob",
+    "probe",
     "investigation",
     "jwt",
     "batch",
     "hunt_reasoning",
     "authorization_review",
     "browser",
+    "swarm",
+    // Scanner family named in the brief: hidden = unused in measured
+    // hunts, and the brief already spends tokens naming them. Hits
+    // remain leads, never findings.
+    "sqlmap",
+    "dalfox",
+    "kxss",
+    "ffuf",
+    "corsy",
+    "crlfuzz",
+    "nuclei",
 ];
 
 /// One-line capability + limit for each hunt tool, for the capability
@@ -251,11 +266,19 @@ pub const HUNT_TOOLS: &[&str] = &[
 pub const HUNT_TOOL_MANIFEST: &[(&str, &str)] = &[
     (
         "httpflow",
-        "stateful HTTP: named cookie-jar sessions per actor, set_auth, import_cookies, compare_actors/compare_preview differentials; exchanges are recorded as evidence. Limits: cookie attributes and some response headers are not surfaced; use `http` for wire-level proof.",
+        "stateful HTTP: named cookie-jar sessions per actor, set_auth, import_cookies, compare_actors/compare_preview differentials; exchanges are recorded as evidence. Terminal response headers are surfaced in full (ordered, duplicates kept, Set-Cookie values fingerprinted with attributes intact); race responses carry no headers.",
     ),
     (
         "http",
         "raw HTTP with full wire control: any method, duplicate headers, host-header override, chunked framing, timing. Use for desync/header/blind classes httpflow cannot evidence.",
+    ),
+    (
+        "oob",
+        "out-of-band callback listener for blind SSRF/XXE/command injection: start returns a token callback_url, poll reads hits with peer IP + probe label, response_body serves an external DTD. Bound: target must route back to this host (lab/LAN, forwarded port, operator tunnel); loopback proves nothing against a remote target.",
+    ),
+    (
+        "probe",
+        "native typed probes, bounded and non-destructive: decoy_check (static lure scan — instruction text, planted credentials, serialized blobs, canary markers; never executes/deserializes), cors_check, cookie_flags, host_header, security_headers/clickjacking, graphql_introspect, takeover_fingerprint (CNAME confirmation still required), storage_listing. Typed verdict + signals + exchanges; a hit is a candidate, never a finding — record via investigation classify_control.",
     ),
     (
         "investigation",
@@ -281,6 +304,23 @@ pub const HUNT_TOOL_MANIFEST: &[(&str, &str)] = &[
         "browser",
         "interactive pages and existing Firefox tabs via the connected bridge; for human-gated setup (login/MFA) and DOM-only surfaces, not ordinary HTTP probing. Needs the live bridge — verify readiness before depending on it.",
     ),
+    (
+        "swarm",
+        "parallel worker sessions: spawn independent leads/surfaces as task-graph nodes (label auto-derived, nodes from ranked queue) so breadth runs in parallel while the main loop goes depth-first on warm candidates. Workers record evidence back through investigation attach; scope and proof gates apply to every worker.",
+    ),
+    (
+        "sqlmap",
+        "SQLi automation after manual rungs; verify every hit by hand",
+    ),
+    (
+        "dalfox",
+        "XSS candidate generation; verify execution context by hand",
+    ),
+    ("kxss", "reflected-parameter XSS candidate generation"),
+    ("ffuf", "content/parameter discovery with rate limits"),
+    ("corsy", "CORS misconfiguration scanning"),
+    ("crlfuzz", "CRLF injection scanning"),
+    ("nuclei", "known-pattern template scanning; hits are leads"),
 ];
 
 /// Render the hunt capability manifest: every hunt tool with what it
@@ -420,6 +460,29 @@ impl DisclosureSelection {
         definitions
             .retain(|def| self.is_visible(&def.name, policy, forced_visible, extra_promoted));
     }
+}
+
+/// Extended-tier tools an allowlist force-advertises before this counts as a
+/// wholesale allowlist defeating progressive disclosure. A short explicit
+/// list is a user statement of intent; a config-generated list naming most
+/// of the registry re-advertises every schema on every request.
+pub const FORCED_EXTENDED_WARNING_THRESHOLD: usize = 16;
+
+/// How many otherwise-hidden (Extended) tools `forced_visible` advertises,
+/// when that count is large enough to warn about. `None` under the legacy
+/// policy (everything is advertised anyway) and for small explicit lists.
+pub fn forced_extended_warning_count(
+    policy: DisclosurePolicy,
+    forced_visible: &HashSet<String>,
+) -> Option<usize> {
+    if policy != DisclosurePolicy::Progressive {
+        return None;
+    }
+    let count = forced_visible
+        .iter()
+        .filter(|name| tier_for(name) == ToolTier::Extended)
+        .count();
+    (count > FORCED_EXTENDED_WARNING_THRESHOLD).then_some(count)
 }
 
 #[cfg(test)]
@@ -599,6 +662,42 @@ mod tests {
         }
         assert!(rendered.contains("86 references"));
         assert!(rendered.contains("skill_manage"));
+    }
+
+    #[test]
+    fn forced_extended_warning_only_for_wholesale_allowlists() {
+        // A short explicit list never warns, even naming Extended tools.
+        let small: HashSet<String> = ["sqlmap", "nmap", "read"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            forced_extended_warning_count(DisclosurePolicy::Progressive, &small),
+            None
+        );
+        // A wholesale allowlist (more Extended tools than the threshold)
+        // warns with the exact hidden-tier count.
+        let wholesale: HashSet<String> = [
+            "sqlmap", "nmap", "nikto", "nuclei", "ffuf", "katana", "gau", "dnsx", "amass", "httpx",
+            "jwt", "httpflow", "batch", "bg", "plan", "swarm", "browser", "desktop", "read",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert!(wholesale.len() > FORCED_EXTENDED_WARNING_THRESHOLD);
+        assert_eq!(
+            forced_extended_warning_count(DisclosurePolicy::Progressive, &wholesale),
+            Some(wholesale.len() - 1)
+        );
+        // Legacy advertises everything by design: nothing to warn about.
+        assert_eq!(
+            forced_extended_warning_count(DisclosurePolicy::Legacy, &wholesale),
+            None
+        );
+        assert_eq!(
+            forced_extended_warning_count(DisclosurePolicy::Progressive, &HashSet::new()),
+            None
+        );
     }
 
     #[test]

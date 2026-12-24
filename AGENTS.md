@@ -53,6 +53,72 @@ $env:CARGO_TARGET_DIR = "C:\Users\or0to\AppData\Local\Temp\alphacode-target"
 
 When working in a shared checkout, inspect diffs before reverting or stashing; preserve other in-flight changes.
 
+## Change and performance workflow
+
+- Read the complete code path touched by a change, including its callers, shared
+  state, error paths, and existing helpers, before adding an abstraction,
+  dependency, cache, or parallel work. Prefer the smallest change that satisfies
+  the actual requirement. Keep validation, security checks, accessibility, and
+  recovery behavior even when simplifying code.
+- For performance work, state the suspected bottleneck and the user-visible
+  effect first. Reproduce it with a repeatable workload, profile or measure the
+  relevant path, and record the baseline before changing code. Compare the same
+  workload and conditions after the change; include correctness checks and
+  median plus tail latency where latency matters. Do not infer a speedup from
+  code size or an unrelated benchmark.
+- For fixes involving branching, loops, parsing, persistence, money, security,
+  concurrency, or external side effects, add a focused regression test for the
+  failure mode and relevant boundary cases. Keep expected behavior explicit;
+  successful compilation alone does not establish correctness.
+- Review the surrounding flow, not just the changed lines. Check callers and
+  consumers, malformed and partial inputs, cancellation and retry behavior,
+  resource ownership, concurrency, and realistic load where relevant. Report
+  findings with the observed behavior, failure consequence, evidence, and a
+  concrete fix. Label unverified concerns as hypotheses.
+- Before finishing, summarize the behavior changed, why the approach fits the
+  existing design, checks run, and material risks or checks that remain. Keep
+  benchmark claims scoped to the workload, machine, build, and configuration
+  actually measured.
+
+## Working on large projects (workflow and mindset)
+
+This repository has ~1,600 Rust files and a 150 MB test binary. Accuracy and
+speed come from narrowing the search before touching code, not from typing fast.
+
+1. **Map before you edit.** Find the entry point, callers, shared state and
+   existing helpers first. Send several searches at once (symbol names, string
+   literals, file paths, error messages). Read the whole call path around a
+   suspected defect, not only the line that looks wrong.
+2. **Pick the smallest real fix.** Reuse existing helpers and modules. Do not
+   add a new abstraction, dependency or cache until the actual requirement and
+   bottleneck are proven. Preserve validation, scope checks, error recovery and
+   accessibility when simplifying.
+3. **Confirm the failure in source.** A bug report or doc claim is a lead, not a
+   fact: verify the current code still has the defect. The jcode and bug-bounty
+   audit docs list concrete defects; check each location before acting.
+4. **Fix causes, not symptoms.** Never weaken an assertion, skip a test or hide
+   an error to make a check pass. When a test fails, decide whether the test or
+   the production behavior is wrong, and write down which one and why.
+5. **Batch work.** Make independent searches, reads and edits in one round
+   trip. Keep changes focused; inspect `git diff` before reverting or stashing
+   so other in-flight edits survive.
+6. **Regression tests for behavioral fixes.** For branching, parsing,
+   persistence, security, concurrency and external side effects, add a focused
+   test for the exact failure and its boundary cases in the same change.
+7. **Verify cheaply, then once fully.** Run the narrowest check that covers the
+   change first (`make test-one FILTER=...`). Use `make check-strict` /
+   `make clippy-strict` for strict gates so the normal target stays warm. Run
+   the full suite only as the final gate. If the user says not to run checks,
+   say clearly what stayed unverified.
+8. **Measure performance.** State the suspected bottleneck and user-visible
+   effect, record a baseline on a repeatable workload, change one thing, and
+   compare the same workload (median and tail latency where latency matters).
+   Never claim a speedup without a measurement; label unmeasured ideas as
+   hypotheses.
+9. **Finish with evidence.** Report what changed, why it fits the design, what
+   checks ran, and what remains unverified or risky. Do not claim observed
+   behavior you did not observe.
+
 ## TUI regression checks
 
 - Keep Windows console reads independent of rendering and daemon work. Preserve the bounded event queue and event order. Never make ordinary typing wait for another key or a paste timer.

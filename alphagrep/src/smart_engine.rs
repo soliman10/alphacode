@@ -98,6 +98,12 @@ pub struct SmartSummary {
     pub best_file: Option<String>,
     /// Files inspected.
     pub scanned: usize,
+    /// Walked files skipped because they were unreadable, oversized, or binary.
+    pub files_skipped: usize,
+    /// Whether the configured walk limit omitted additional files.
+    pub walk_truncated: bool,
+    /// Directory entries that could not be read during traversal.
+    pub walk_errors: usize,
     /// Diagnostic text.
     pub note: Option<String>,
 }
@@ -214,7 +220,9 @@ struct Plan {
     relations: Vec<String>,
     kinds: Vec<String>,
     paths: Vec<String>,
+    path_globs: Vec<Option<globset::GlobMatcher>>,
     exclude: Vec<String>,
+    exclude_content: Vec<String>,
     weights: RelationWeights,
     notes: Vec<String>,
 }
@@ -267,10 +275,25 @@ impl Plan {
             .iter()
             .map(|path| normalise_path_filter(path))
             .collect();
+        let path_globs = paths
+            .iter()
+            .map(|path| {
+                if path.contains('*') || path.contains('?') {
+                    Glob::new(path).ok().map(|glob| glob.compile_matcher())
+                } else {
+                    None
+                }
+            })
+            .collect();
         let exclude: Vec<String> = query
             .exclude
             .iter()
             .map(|term| term.to_ascii_lowercase())
+            .collect();
+        let exclude_content = exclude
+            .iter()
+            .filter(|term| term.chars().count() >= 3)
+            .cloned()
             .collect();
 
         let mut plan = Self {
@@ -280,7 +303,9 @@ impl Plan {
             relations: query.relations.clone(),
             kinds,
             paths,
+            path_globs,
             exclude,
+            exclude_content,
             weights,
             notes,
         };
@@ -306,10 +331,9 @@ impl Plan {
         if self.kinds.is_empty() {
             return true;
         }
-        let lowered = kind.to_ascii_lowercase();
-        self.kinds
-            .iter()
-            .any(|wanted| wanted == &lowered || wanted == "any" || wanted == "symbol")
+        self.kinds.iter().any(|wanted| {
+            kind.eq_ignore_ascii_case(wanted) || wanted == "any" || wanted == "symbol"
+        })
     }
 
     fn path_ok(&self, relative: &str) -> bool {
@@ -317,27 +341,32 @@ impl Plan {
             return true;
         }
         let lowered = relative.to_ascii_lowercase();
-        self.paths.iter().any(|filter| {
-            if filter.contains('*') || filter.contains('?') {
-                Glob::new(filter)
-                    .map(|glob| glob.compile_matcher().is_match(&lowered))
-                    .unwrap_or(false)
-            } else {
-                lowered.contains(filter.as_str())
-            }
-        })
+        self.paths
+            .iter()
+            .zip(&self.path_globs)
+            .any(|(filter, matcher)| {
+                if filter.contains('*') || filter.contains('?') {
+                    matcher.as_ref().is_some_and(|glob| glob.is_match(&lowered))
+                } else {
+                    lowered.contains(filter.as_str())
+                }
+            })
     }
 
-    fn excluded(&self, relative: &str, text: &str) -> bool {
+    fn excluded_path(&self, relative: &str) -> bool {
         if self.exclude.is_empty() {
             return false;
         }
         let lowered_path = relative.to_ascii_lowercase();
-        let lowered_text = text.to_ascii_lowercase();
-        self.exclude.iter().any(|term| {
-            lowered_path.contains(term.as_str())
-                || (term.chars().count() >= 3 && lowered_text.contains(term.as_str()))
-        })
+        self.exclude
+            .iter()
+            .any(|term| lowered_path.contains(term.as_str()))
+    }
+
+    fn excluded_lowered(&self, lowered_text: &str) -> bool {
+        self.exclude_content
+            .iter()
+            .any(|term| lowered_text.contains(term.as_str()))
     }
 
     fn describe(&self) -> Vec<String> {
@@ -410,21 +439,35 @@ pub fn run_smart(root: &Path, query: &SmartQuery, args: &SmartArgs) -> Result<Sm
     // in ~0.11 s. `collect` preserves the walked file order, so the candidate
     // list, and therefore every ranking tie-break, is identical to the serial
     // pass.
-    let files = fsutil::collect_files(&scope);
+    let walk = fsutil::collect_files_with_status(&scope);
+    let walk_truncated = walk.truncated;
+    let walk_errors = walk.errors;
+    let files = walk.files;
     let scans: Vec<(usize, Option<Candidate>)> = files
         .par_iter()
         .filter(|file| plan.path_ok(&file.relative))
         .map(|file| {
+            // Path exclusion needs no file contents; checking it first
+            // avoids reading files that will be discarded anyway. The
+            // scanned count is preserved.
+            if plan.excluded_path(&file.relative) {
+                return (1, None);
+            }
             let Some(text) = fsutil::read_text(&file.absolute) else {
                 return (0, None);
             };
-            if plan.excluded(&file.relative, &text) {
+            let lowered_text = text.to_ascii_lowercase();
+            if plan.excluded_lowered(&lowered_text) {
                 return (1, None);
             }
-            (1, scan_file(file, &text, &plan, context.as_ref(), args))
+            (
+                1,
+                scan_file(file, &text, &lowered_text, &plan, context.as_ref(), args),
+            )
         })
         .collect();
     let scanned = scans.iter().map(|(read, _)| *read).sum::<usize>();
+    let files_skipped = scans.iter().filter(|(read, _)| *read == 0).count();
     let mut candidates: Vec<Candidate> = scans
         .into_iter()
         .filter_map(|(_, candidate)| candidate)
@@ -439,11 +482,11 @@ pub fn run_smart(root: &Path, query: &SmartQuery, args: &SmartArgs) -> Result<Sm
     });
 
     let matched_files = candidates.len();
-    let file_limit = args.max_files.max(1);
+    let file_limit = args.max_files;
     let truncated_files = matched_files > file_limit;
     candidates.truncate(file_limit);
 
-    let budget = args.max_regions.max(1);
+    let budget = args.max_regions;
     let per_file = budget.div_ceil(candidates.len().max(1));
     let mut remaining = budget;
     if want_regions {
@@ -488,7 +531,7 @@ pub fn run_smart(root: &Path, query: &SmartQuery, args: &SmartArgs) -> Result<Sm
         });
     }
 
-    let note = if files.is_empty() {
+    let mut note = if files.is_empty() {
         Some(format!(
             "no file matched {} (scanned {scanned} files); try a shorter subject such as subject:auth, add support: terms, or widen path:/glob:",
             plan.subjects_display.join(" ")
@@ -501,6 +544,35 @@ pub fn run_smart(root: &Path, query: &SmartQuery, args: &SmartArgs) -> Result<Sm
     } else {
         None
     };
+    if walk_truncated {
+        note = Some(match note {
+            Some(existing) => format!(
+                "{existing}; search stopped at a filesystem walk limit, so results may be incomplete"
+            ),
+            None => "search stopped at a filesystem walk limit, so results may be incomplete"
+                .to_string(),
+        });
+    }
+    if walk_errors > 0 {
+        note = Some(match note {
+            Some(existing) => format!(
+                "{existing}; skipped {walk_errors} unreadable filesystem entries, so results may be incomplete"
+            ),
+            None => format!(
+                "skipped {walk_errors} unreadable filesystem entries, so results may be incomplete"
+            ),
+        });
+    }
+    if files_skipped > 0 {
+        note = Some(match note {
+            Some(existing) => format!(
+                "{existing}; could not inspect {files_skipped} walked file(s) because they were unreadable, oversized, or binary, so results may be incomplete"
+            ),
+            None => format!(
+                "could not inspect {files_skipped} walked file(s) because they were unreadable, oversized, or binary, so results may be incomplete"
+            ),
+        });
+    }
 
     let mut plan_lines = plan.describe();
     if !want_regions {
@@ -518,6 +590,9 @@ pub fn run_smart(root: &Path, query: &SmartQuery, args: &SmartArgs) -> Result<Sm
             total_regions,
             best_file,
             scanned,
+            files_skipped,
+            walk_truncated,
+            walk_errors,
             note,
         },
     })
@@ -526,6 +601,7 @@ pub fn run_smart(root: &Path, query: &SmartQuery, args: &SmartArgs) -> Result<Sm
 fn scan_file(
     file: &fsutil::WalkedFile,
     text: &str,
+    lowered_text: &str,
     plan: &Plan,
     context: Option<&HarnessContext>,
     args: &SmartArgs,
@@ -535,7 +611,6 @@ fn scan_file(
     // preserves both byte length and line boundaries: the lowered lines are
     // index-aligned with `text.lines()`. On a 360k-line repository the old
     // shape made one heap allocation per source line in every scanned file.
-    let lowered_text = text.to_ascii_lowercase();
     let lowered: Vec<&str> = lowered_text.lines().collect();
 
     let name = file
@@ -572,7 +647,17 @@ fn scan_file(
     let mut matched_lines: Vec<usize> = Vec::new();
     let mut hit_terms: BTreeSet<String> = BTreeSet::new();
     let mut usage_evidence = false;
+    // A line hit requires the term to occur in the text at all, so one
+    // whole-text memmem per term can skip the per-line loop for the
+    // overwhelming majority of files that mention no subject.
+    let any_term_present = plan
+        .subject_terms
+        .iter()
+        .any(|term| lowered_text.contains(term.as_str()));
     for (index, line) in lowered.iter().enumerate() {
+        if !any_term_present {
+            break;
+        }
         let Some(term) = plan.longest_term_in(line) else {
             continue;
         };

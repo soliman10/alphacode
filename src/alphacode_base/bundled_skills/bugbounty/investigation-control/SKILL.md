@@ -36,6 +36,20 @@ resolved-with-evidence, deferred-with-reason, or outside-scope. A timeout or a
 missing account is blocked/inconclusive, not resolved. Keep failed attempts;
 new constraints may make a previously blocked path testable.
 
+## Lead lifecycle (investigation tool)
+
+States: discovered → hypothesized (action=plan) → investigating
+(action=execute) → validated (action=verify proof gate only) or rejected
+(contradicting evidence required). Blocked, paused and inconclusive are
+recoverable, never terminal: action=reopen with a reason naming how the
+blocker cleared (no new proof needed), or transition to hypothesized, then
+plan/execute again. Only validated/rejected leads need fresh evidence to
+reopen. Mis-attached evidence is corrected with action=reclassify
+(supports + reason), which records the correction in history.
+finalize_finding consumes the proof recorded by a passed verify; without
+verify there is nothing to finalize. An illegal-transition error names the
+legal next states — follow it instead of retrying other actions blindly.
+
 ## Read for constraints and boundaries
 
 Inspect supplied scope, source, routes, manifests, documentation and raw tool
@@ -77,6 +91,14 @@ the reason; do not fabricate calibrated probabilities or expected payouts.
   chain, or mechanism whose required feature has not been observed.
 - Blocked: missing scope, role, fixture, environment or reliable oracle. Record
   exactly what would unblock it and continue independent permitted work.
+  A credential wall is the common case: the flow demands a one-time code or
+  second factor and no fixture in hand can produce it. That is a blocked lead
+  with an exact prerequisite — a test account with a deliverable code channel,
+  a TOTP seed fixture, or a second owned account — plus the reopen condition
+  (the fixture arriving, or the surface changing). Request the fixture from
+  the operator once, in the record, and move on; repeated submits against an
+  unchanged rejection are not progress toward unblocking, and a surface that
+  stops returning new evidence gets parked, not cycled.
 
 Do not discard a valid lower-severity issue to chase an imagined critical.
 After sufficient proof, record it and reprioritize independent coverage. Avoid

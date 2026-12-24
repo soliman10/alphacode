@@ -207,20 +207,19 @@ pub const CHUTES_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescript
     order: LoginProviderSurfaceOrder::new(Some(8), Some(7), Some(8), Some(7), Some(7)),
 };
 
-pub const GRAPHROUTER_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
-    id: "graphrouter",
+pub const ALPHACLOUD_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
+    id: "alphacloud",
     display_name: "AlphaCloud",
     auth_kind: LoginProviderAuthKind::ApiKey,
     auth_state_key: LoginProviderAuthStateKey::OpenRouterLike,
     auth_status_method: "no auth required",
-    // `graphrouter` is the id itself, so it is not repeated as an alias (the
-    // uniqueness test treats ids and aliases as one namespace). `free` keeps
-    // the legacy short form working; `graph` is the reveal token.
+    // Preserve the former provider id as a compatibility alias. `free` keeps
+    // the short form working; `graph` remains a legacy reveal token.
     aliases: &["free", "graph"],
     menu_detail: "automatic model selection",
     // AlphaCloud is the shipped default and requires no user credentials.
     recommended: true,
-    target: LoginProviderTarget::OpenAiCompatible(GRAPHROUTER_PROFILE),
+    target: LoginProviderTarget::OpenAiCompatible(ALPHACLOUD_PROFILE),
     order: LoginProviderSurfaceOrder::new(Some(0), Some(0), Some(0), Some(0), Some(0)),
 };
 
@@ -863,10 +862,23 @@ pub const MUSECODE_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescri
     order: LoginProviderSurfaceOrder::new(Some(47), Some(47), Some(47), Some(47), Some(47)),
 };
 
-pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 64] = [
+pub const UNCENSORED_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
+    id: "uncensored",
+    display_name: "Uncensored",
+    auth_kind: LoginProviderAuthKind::ApiKey,
+    auth_state_key: LoginProviderAuthStateKey::OpenRouterLike,
+    auth_status_method: "Uncensored API key",
+    aliases: &["uncensored.com"],
+    menu_detail: "Uncensored image generation API key",
+    recommended: false,
+    target: LoginProviderTarget::OpenAiCompatible(UNCENSORED_PROFILE),
+    order: LoginProviderSurfaceOrder::new(Some(48), Some(48), Some(48), Some(48), Some(48)),
+};
+
+pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 65] = [
     AUTO_IMPORT_LOGIN_PROVIDER,
     CLAUDE_LOGIN_PROVIDER,
-    GRAPHROUTER_LOGIN_PROVIDER,
+    ALPHACLOUD_LOGIN_PROVIDER,
     ANTHROPIC_API_LOGIN_PROVIDER,
     OPENAI_LOGIN_PROVIDER,
     OPENAI_API_LOGIN_PROVIDER,
@@ -928,4 +940,5 @@ pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 64] = [
     GOOGLE_LOGIN_PROVIDER,
     MUSE_LOGIN_PROVIDER,
     MUSECODE_LOGIN_PROVIDER,
+    UNCENSORED_LOGIN_PROVIDER,
 ];

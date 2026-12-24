@@ -345,6 +345,15 @@ async fn handle_remote_key_internal(
         return Ok(());
     }
 
+    // Match the local composer path: expanding a toast must not consume
+    // Enter, and it remains available while the user has a remote draft.
+    if code == KeyCode::Char('e')
+        && modifiers == KeyModifiers::ALT
+        && crate::alphacode_tui::tui::ui_error_toast::toggle_latest_expand().is_some()
+    {
+        return Ok(());
+    }
+
     // Inline hotkey feedback: when a known-but-rarely-used chord is pressed,
     // show "you just pressed X → does Y". Placed after the overlay handlers so
     // overlay-local keys stay silent. Unknown chords are reported at the
@@ -797,10 +806,7 @@ async fn handle_remote_key_internal(
         }
     }
 
-    if code == KeyCode::Enter
-        && modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
-        && !app.input.trim().starts_with('/')
-    {
+    if code == KeyCode::Enter && modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) {
         if app.activate_picker_from_preview() {
             return Ok(());
         }
@@ -808,7 +814,21 @@ async fn handle_remote_key_internal(
         if !app.input.is_empty() {
             let prepared = input::take_prepared_input(app);
 
-            if app.route_next_prompt_to_new_session {
+            let trimmed = prepared.raw_input.trim_start();
+            if trimmed.starts_with('/')
+                && !crate::alphacode_tui::tui::composer_token::is_typing_path(trimmed)
+            {
+                submit_remote_slash_input(app, remote, prepared).await?;
+                return Ok(());
+            }
+            if input::extract_input_shell_command(&prepared.expanded).is_some() {
+                submit_prepared_remote_input(app, remote, prepared).await?;
+                return Ok(());
+            }
+            let routes_to_new_session = app.route_next_prompt_to_new_session
+                && !trimmed.starts_with('/')
+                && input::extract_input_shell_command(trimmed).is_none();
+            if routes_to_new_session {
                 route_prepared_input_to_new_remote_session(app, remote, prepared).await?;
                 return Ok(());
             }
@@ -913,7 +933,10 @@ async fn handle_remote_key_internal(
                     return Ok(());
                 }
 
-                if app.route_next_prompt_to_new_session {
+                let routes_to_new_session = app.route_next_prompt_to_new_session
+                    && !trimmed.starts_with('/')
+                    && input::extract_input_shell_command(trimmed).is_none();
+                if routes_to_new_session {
                     route_prepared_input_to_new_remote_session(app, remote, prepared).await?;
                     return Ok(());
                 }
@@ -938,12 +961,12 @@ async fn handle_remote_key_internal(
             app.scroll_down(dec);
         }
         KeyCode::Esc => {
-            // Match the local escape stack: dismiss the transient toast layer
+            // Match the local escape stack: dismiss one transient toast
             // first, then close inline UI, and only then clear/interrupt the
             // composer. Otherwise remote sessions either leave an error toast
             // stuck on screen or discard a draft that local mode preserves.
-            if crate::alphacode_tui::tui::ui_error_toast::count() > 0 {
-                crate::alphacode_tui::tui::ui_error_toast::clear();
+            if crate::alphacode_tui::tui::ui_error_toast::dismiss_latest() {
+                // The newest toast consumed this Escape key.
             } else if app
                 .inline_interactive_state
                 .as_ref()

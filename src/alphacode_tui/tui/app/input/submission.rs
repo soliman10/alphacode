@@ -138,6 +138,27 @@ impl App {
         }
         self.refresh_split_view_if_needed();
     }
+
+    pub(in crate::alphacode_tui::tui::app) fn append_streaming_text_owned(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        if self.reasoning_streaming && !text.trim().is_empty() {
+            self.close_reasoning_region(None);
+        }
+        if self.reasoning_partial_len > 0 {
+            self.reasoning_partial_len = 0;
+        }
+        self.streaming.push_text_owned(text);
+        if self.streaming.check_repetition() && !self.repetition_stop_requested {
+            crate::logging::warn(&format!(
+                "streaming repetition detected (streak={}); stopping this turn",
+                self.streaming.repetition_streak,
+            ));
+            self.repetition_stop_requested = true;
+        }
+        self.refresh_split_view_if_needed();
+    }
 }
 
 impl App {
@@ -161,7 +182,7 @@ impl App {
                         // (so the region's blank-line separator is preserved). The
                         // buffer also queues an explicit CloseReasoning before
                         // non-whitespace text, so this is normally already closed.
-                        self.append_streaming_text(&text);
+                        self.append_streaming_text_owned(text);
                         changed = true;
                     }
                 }
@@ -386,6 +407,9 @@ impl App {
         if self.activate_picker_from_preview() {
             return;
         }
+        if reject_oversized_input(self) {
+            return;
+        }
         // An explicit composer submit releases a reload-recovered queue; the
         // remote follow-up loop may then dispatch it after this turn.
         self.recovered_queue_held_for_user_submit = false;
@@ -398,13 +422,6 @@ impl App {
         // commands, secret-intercept inputs, oversized pastes, or clipboard
         // content which should not be stored in prompt history).
         self.record_prompt_history(&raw_input);
-        if let Some(notice) = input_exceeds_submit_limit(&input) {
-            self.input = raw_input;
-            self.cursor_pos = self.input.len();
-            self.set_status_notice(notice.clone());
-            self.push_display_message(DisplayMessage::system(notice));
-            return;
-        }
         let submitted_pastes = std::mem::take(&mut self.pasted_contents);
         self.cursor_pos = 0;
         self.clear_input_undo_history();
@@ -435,8 +452,8 @@ impl App {
         let trimmed = input.trim();
         // Keep legacy `/graph` input from being submitted as a prompt. The
         // AlphaCloud route is already available automatically.
-        if crate::alphacode_provider_metadata::text_reveals_graphrouter(trimmed) {
-            let first = crate::alphacode_provider_metadata::reveal_graphrouter();
+        if crate::alphacode_provider_metadata::text_reveals_alphacloud(trimmed) {
+            let first = crate::alphacode_provider_metadata::reveal_alphacloud();
             let bare = trimmed
                 .split(|c: char| !c.is_ascii_alphanumeric())
                 .filter(|word| !word.is_empty())

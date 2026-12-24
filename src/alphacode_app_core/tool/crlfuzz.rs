@@ -264,10 +264,26 @@ impl Tool for CrlfuzzTool {
                 },
                 "threads": {
                     "type": "integer",
-                    "description": "Concurrent threads. Default: 10."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_WORKERS,
+                    "description": "Concurrent threads (1 to 500). Default: 10."
+                },
+                "concurrency": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_WORKERS,
+                    "description": "Concurrent requests (1 to 500). Omit to use crlfuzz's default."
+                },
+                "rate_limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_RATE,
+                    "description": "Maximum requests per second (1 to 100000)."
                 },
                 "timeout": {
                     "type": "integer",
+                    "minimum": 1,
+                    "maximum": 300,
                     "description": "Timeout in seconds."
                 },
                 "proxy": {
@@ -348,63 +364,64 @@ impl CrlfuzzTool {
 }
 
 fn normalize_crlfuzz_input(input: &Value) -> Result<CrlfuzzInput> {
-    let mut params: CrlfuzzInput = serde_json::from_value(input.clone()).unwrap_or(CrlfuzzInput {
-        url: Vec::new(),
-        input: None,
-        threads: None,
-        timeout: None,
-        proxy: None,
-        output: None,
-        json: false,
-        silent: false,
-        follow_redirects: false,
-        headers: Vec::new(),
-        cookies: None,
-        user_agent: None,
-        data: None,
-        method: None,
-        wordlist: None,
-        scan_type: None,
-        payload: None,
-        payload_file: None,
-        filter: None,
-        match_pattern: None,
-        status_codes: None,
-        exclude_status: None,
-        max_time: None,
-        delay: None,
-        retries: None,
-        concurrency: None,
-        rate_limit: None,
-        burst: None,
-        jitter: None,
-        seed: None,
-        output_format: None,
-        found_action: None,
-        found_action_shell: None,
-        found_action_url: None,
-        found_action_file: None,
-        found_action_data: None,
-        found_action_header: None,
-        found_action_cookie: None,
-        found_action_method: None,
-        found_action_param: None,
-        found_action_payload: None,
-        found_action_payload_file: None,
-        found_action_filter: None,
-        found_action_match: None,
-        found_action_status_codes: None,
-        found_action_exclude_status: None,
-        found_action_max_time: None,
-        found_action_delay: None,
-        found_action_retries: None,
-        found_action_concurrency: None,
-        found_action_rate_limit: None,
-        found_action_burst: None,
-        found_action_jitter: None,
-        found_action_seed: None,
-        found_action_output_format: None,
-    });
+    let mut params: CrlfuzzInput =
+        super::serde_coerce::from_value_ref(input).unwrap_or(CrlfuzzInput {
+            url: Vec::new(),
+            input: None,
+            threads: None,
+            timeout: None,
+            proxy: None,
+            output: None,
+            json: false,
+            silent: false,
+            follow_redirects: false,
+            headers: Vec::new(),
+            cookies: None,
+            user_agent: None,
+            data: None,
+            method: None,
+            wordlist: None,
+            scan_type: None,
+            payload: None,
+            payload_file: None,
+            filter: None,
+            match_pattern: None,
+            status_codes: None,
+            exclude_status: None,
+            max_time: None,
+            delay: None,
+            retries: None,
+            concurrency: None,
+            rate_limit: None,
+            burst: None,
+            jitter: None,
+            seed: None,
+            output_format: None,
+            found_action: None,
+            found_action_shell: None,
+            found_action_url: None,
+            found_action_file: None,
+            found_action_data: None,
+            found_action_header: None,
+            found_action_cookie: None,
+            found_action_method: None,
+            found_action_param: None,
+            found_action_payload: None,
+            found_action_payload_file: None,
+            found_action_filter: None,
+            found_action_match: None,
+            found_action_status_codes: None,
+            found_action_exclude_status: None,
+            found_action_max_time: None,
+            found_action_delay: None,
+            found_action_retries: None,
+            found_action_concurrency: None,
+            found_action_rate_limit: None,
+            found_action_burst: None,
+            found_action_jitter: None,
+            found_action_seed: None,
+            found_action_output_format: None,
+        });
     if !params.url.is_empty() {
         return Ok(params);
     }
@@ -448,10 +465,15 @@ fn build_args(params: &CrlfuzzInput) -> Result<Vec<String>> {
     }
 
     if let Some(threads) = params.threads {
+        let threads = super::recon_common::positive_worker_count(Some(threads), 10, "crlfuzz")?;
         args.push("-t".to_string());
         args.push(threads.to_string());
     }
     if let Some(timeout) = params.timeout {
+        anyhow::ensure!(
+            (1..=300).contains(&timeout),
+            "crlfuzz timeout must be between 1 and 300 seconds; received {timeout}."
+        );
         args.push("-timeout".to_string());
         args.push(timeout.to_string());
     }
@@ -541,10 +563,17 @@ fn build_args(params: &CrlfuzzInput) -> Result<Vec<String>> {
         args.push(retries.to_string());
     }
     if let Some(concurrency) = params.concurrency {
+        let concurrency =
+            super::recon_common::positive_worker_count(Some(concurrency), 1, "crlfuzz")?;
         args.push("-concurrency".to_string());
         args.push(concurrency.to_string());
     }
     if let Some(rate) = params.rate_limit {
+        anyhow::ensure!(
+            (1..=super::recon_common::MAX_RECON_RATE).contains(&rate),
+            "crlfuzz rate limit must be between 1 and {} requests per second; received {rate}.",
+            super::recon_common::MAX_RECON_RATE
+        );
         args.push("-rate".to_string());
         args.push(rate.to_string());
     }
@@ -637,6 +666,11 @@ fn build_args(params: &CrlfuzzInput) -> Result<Vec<String>> {
         args.push(retries.to_string());
     }
     if let Some(concurrency) = params.found_action_concurrency {
+        let concurrency = super::recon_common::positive_worker_count(
+            Some(concurrency),
+            1,
+            "crlfuzz found-action",
+        )?;
         args.push("-fa-concurrency".to_string());
         args.push(concurrency.to_string());
     }

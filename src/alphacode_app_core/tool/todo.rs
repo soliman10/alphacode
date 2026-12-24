@@ -43,7 +43,113 @@ fn validate_input_scores(input: &TodoInput) -> Result<()> {
     Ok(())
 }
 
-fn validate_todo_items(todos: &mut [TodoItem]) -> Result<()> {
+/// Exact item shape shown in validation errors, filled with the
+/// offending item's own values where they are usable so the caller can
+/// copy, fix one field, and resend instead of guessing the schema.
+fn todo_item_example(todo: &TodoItem, status: &str, completion_confidence: Value) -> String {
+    json!({
+        "id": if todo.id.trim().is_empty() { "my-task-id" } else { todo.id.trim() },
+        "content": if todo.content.trim().is_empty() { "What to do" } else { todo.content.trim() },
+        "status": status,
+        "priority": if todo.priority.trim().is_empty() { "medium" } else { todo.priority.trim() },
+        "blocked_by": [],
+        "confidence": todo.confidence,
+        "completion_confidence": completion_confidence,
+    })
+    .to_string()
+}
+
+fn slug_tokens(text: &str) -> std::collections::HashSet<String> {
+    const STOPWORDS: &[&str] = &[
+        "the",
+        "a",
+        "an",
+        "to",
+        "of",
+        "and",
+        "or",
+        "first",
+        "finish",
+        "finished",
+        "complete",
+        "completed",
+        "do",
+        "done",
+        "task",
+        "todo",
+        "item",
+        "work",
+        "before",
+        "after",
+        "then",
+        "wait",
+        "waiting",
+        "for",
+        "on",
+    ];
+    text.to_ascii_lowercase()
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty() && !STOPWORDS.contains(token))
+        .map(str::to_string)
+        .collect()
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut previous: Vec<usize> = (0..=b_chars.len()).collect();
+    for (i, a_ch) in a.chars().enumerate() {
+        let mut current = vec![i + 1];
+        for (j, b_ch) in b_chars.iter().enumerate() {
+            let substitution = previous[j] + usize::from(a_ch != *b_ch);
+            current.push(substitution.min(previous[j + 1] + 1).min(current[j] + 1));
+        }
+        previous = current;
+    }
+    previous[b_chars.len()]
+}
+
+/// Nearest existing todo id for a free-text or mistyped `blocked_by`
+/// entry, matched against both ids and item content. Returns `None`
+/// when nothing is close enough to suggest responsibly.
+fn nearest_todo_id(blocker: &str, candidates: &[(String, String)]) -> Option<String> {
+    let blocker_tokens = slug_tokens(blocker);
+    let mut blocker_sorted: Vec<&String> = blocker_tokens.iter().collect();
+    blocker_sorted.sort();
+    let blocker_slug = blocker_sorted
+        .iter()
+        .map(|token| token.as_str())
+        .collect::<Vec<_>>()
+        .join("-");
+    let mut best: Option<(f64, &str)> = None;
+    for (id, content) in candidates {
+        let candidate_tokens = slug_tokens(&format!("{id} {content}"));
+        let overlap = blocker_tokens.intersection(&candidate_tokens).count() as f64;
+        let union = blocker_tokens.union(&candidate_tokens).count() as f64;
+        let token_score = if union == 0.0 { 0.0 } else { overlap / union };
+        let mut id_tokens: Vec<String> = slug_tokens(id).into_iter().collect();
+        id_tokens.sort();
+        let id_slug = id_tokens.join("-");
+        let longest = blocker_slug.len().max(id_slug.len()) as f64;
+        let edit_score = if longest == 0.0 {
+            0.0
+        } else {
+            1.0 - edit_distance(&blocker_slug, &id_slug) as f64 / longest
+        };
+        let score = token_score.max(edit_score * 0.9);
+        if score >= 0.34 && best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, id));
+        }
+    }
+    best.map(|(_, id)| id.to_string())
+}
+
+/// Returns non-blocking warnings (parallel starts ahead of a
+/// prerequisite) for the tool output; hard errors still bail.
+fn validate_todo_items(
+    todos: &mut [TodoItem],
+    require_completion_confidence: bool,
+) -> Result<Vec<String>> {
+    let mut warnings = Vec::new();
     let mut ids = std::collections::HashSet::new();
     for todo in todos.iter_mut() {
         validate_score(todo.confidence, "Todo confidence")?;
@@ -64,10 +170,23 @@ fn validate_todo_items(todos: &mut [TodoItem]) -> Result<()> {
             "completed" | "done" => "completed",
             "cancelled" | "canceled" => "cancelled",
             "blocked" => "blocked",
-            _ => anyhow::bail!("Invalid status for todo '{}': {}", todo.id, todo.status),
+            _ => anyhow::bail!(
+                "Invalid status for todo '{}': '{}'. Expected one of: pending, in_progress, completed, blocked, cancelled. Exact item shape: {}",
+                todo.id,
+                todo.status,
+                todo_item_example(todo, "pending", Value::Null)
+            ),
         }
         .to_string();
-        if todo.status != "completed" {
+        if todo.status == "completed" {
+            if require_completion_confidence && todo.completion_confidence.is_none() {
+                anyhow::bail!(
+                    "Completed todo '{}' is missing completion_confidence (required for every completed item). Add an evidence-backed 0-100 score for checks actually run; planning confidence is not copied automatically. Keep the item open if unfinished. Exact item shape (replace 90 with your evidence-backed score): {}",
+                    todo.id,
+                    todo_item_example(todo, "completed", json!(90))
+                );
+            }
+        } else {
             // A reopen invalidates the previous completion assessment. Keep
             // confidence_history as the audit trail, but require a fresh score
             // if this item is completed again.
@@ -82,6 +201,10 @@ fn validate_todo_items(todos: &mut [TodoItem]) -> Result<()> {
         .iter()
         .map(|todo| (todo.id.clone(), todo.status.clone()))
         .collect::<HashMap<_, _>>();
+    let id_candidates: Vec<(String, String)> = todos
+        .iter()
+        .map(|todo| (todo.id.clone(), todo.content.clone()))
+        .collect();
     for todo in todos.iter_mut() {
         let mut seen = std::collections::HashSet::new();
         todo.blocked_by.retain_mut(|blocker| {
@@ -93,16 +216,55 @@ fn validate_todo_items(todos: &mut [TodoItem]) -> Result<()> {
                 anyhow::bail!("Todo '{}' cannot depend on itself", todo.id);
             }
             let Some(dependency_status) = dependency_status.get(blocker) else {
-                anyhow::bail!("Todo '{}' depends on unknown todo id '{blocker}'", todo.id);
-            };
-            if matches!(todo.status.as_str(), "in_progress" | "completed")
-                && dependency_status != "completed"
-            {
+                // `blocked_by` holds ids from this same list, not free
+                // text. Name the nearest valid id (fuzzy-matched on id
+                // and content) plus the exact shape, so one corrected
+                // resend fixes it instead of another guess.
+                let suggestion = nearest_todo_id(blocker, &id_candidates);
+                let valid_ids = id_candidates
+                    .iter()
+                    .take(20)
+                    .map(|(id, _)| id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let example_id = suggestion
+                    .clone()
+                    .or_else(|| id_candidates.first().map(|(id, _)| id.clone()))
+                    .unwrap_or_else(|| "existing-todo-id".to_string());
                 anyhow::bail!(
-                    "Todo '{}' cannot be {} while prerequisite '{}' is not completed",
+                    "Todo '{}' depends on unknown todo id '{blocker}'. blocked_by must contain ids of todos in this same list, not free text.{} Valid ids: [{valid_ids}]. Exact shape: {{\"blocked_by\": [\"{example_id}\"]}}",
                     todo.id,
-                    todo.status,
-                    blocker
+                    suggestion
+                        .map(|id| format!(" Did you mean '{id}'?"))
+                        .unwrap_or_default()
+                );
+            };
+            // Parallel workstreams legitimately start before a
+            // prerequisite finishes (and scaffold-generated dependencies
+            // go stale): starting is allowed with a warning. Completing
+            // ahead of an open prerequisite stays refused, with the
+            // exact fixes named. A cancelled prerequisite satisfies the
+            // dependency (it will never complete; blocking forever on it
+            // stranded dependents).
+            if dependency_status == "cancelled" {
+                warnings.push(format!(
+                    "Todo '{}' prerequisite '{}' was cancelled; dependency treated as satisfied and pruned",
+                    todo.id, blocker
+                ));
+            } else if todo.status == "in_progress" && dependency_status != "completed" {
+                warnings.push(format!(
+                    "Todo '{}' started while prerequisite '{}' is {dependency_status} (parallel work allowed; complete '{}' first if the dependency is real, or remove it from blocked_by if stale)",
+                    todo.id, blocker, blocker
+                ));
+            } else if todo.status == "completed" && dependency_status != "completed" {
+                anyhow::bail!(
+                    "Todo '{}' cannot be completed while prerequisite '{}' is {dependency_status}. Fix one of: complete '{}' first (with completion_confidence), remove '{}' from '{}' blocked_by if the dependency is stale, or keep '{}' in_progress (parallel start is allowed)",
+                    todo.id,
+                    blocker,
+                    blocker,
+                    blocker,
+                    todo.id,
+                    todo.id
                 );
             }
         }
@@ -142,7 +304,30 @@ fn validate_todo_items(todos: &mut [TodoItem]) -> Result<()> {
     if visited != todos.len() {
         anyhow::bail!("Todo dependencies contain a cycle");
     }
-    Ok(())
+    prune_satisfied_dependencies(todos);
+    Ok(warnings)
+}
+
+/// Drop `blocked_by` entries whose prerequisite has already completed.
+///
+/// The gate above rejects starting or completing an item while a prerequisite
+/// is open, so a reference to a completed item no longer describes a live
+/// block: it describes history that every consumer would have to re-resolve
+/// against the list. Keeping it also stranded finished items on `(blocked)` in
+/// the todo widget, cards, and turn notifications, which tested only
+/// `blocked_by.is_empty()`. Pruning at the write boundary makes the stored list
+/// mean what it says; [`crate::alphacode_task_types::todo_still_blocked`] still
+/// resolves older persisted lists that predate this normalization.
+fn prune_satisfied_dependencies(todos: &mut [TodoItem]) {
+    let completed: std::collections::HashSet<String> = todos
+        .iter()
+        .filter(|todo| matches!(todo.status.as_str(), "completed" | "cancelled"))
+        .map(|todo| todo.id.clone())
+        .collect();
+    for todo in todos.iter_mut() {
+        todo.blocked_by
+            .retain(|blocker| !completed.contains(blocker));
+    }
 }
 
 /// Fold each incoming todo's confidence into its tool-maintained history.
@@ -175,8 +360,11 @@ fn merge_confidence_history(previous: &[TodoItem], incoming: &mut [TodoItem]) {
         {
             history.push(value);
         }
+        // A completed item is assessed by its own completion score. Never
+        // substitute the planning confidence here: it measures a prediction
+        // made before the work, not evidence from the completed result.
         let observation = if todo.status == "completed" {
-            todo.completion_confidence.or(todo.confidence)
+            todo.completion_confidence
         } else {
             todo.confidence
         };
@@ -234,11 +422,26 @@ fn merge_goals(stored: &[TodoGoal], incoming: Option<Vec<TodoGoal>>) -> Vec<Todo
         let previous = stored
             .iter()
             .find(|prev| goal_group_key(prev.group.as_deref()) == goal.group);
+        // Seed from the stored score when a legacy record has no history yet;
+        // otherwise the first update after upgrade would compare against only
+        // the incoming value and lose the earlier point.
         goal.closed_feedback_loop_history = previous
-            .map(|prev| prev.closed_feedback_loop_history.clone())
+            .map(|prev| {
+                if prev.closed_feedback_loop_history.is_empty() {
+                    prev.closed_feedback_loop.into_iter().collect()
+                } else {
+                    prev.closed_feedback_loop_history.clone()
+                }
+            })
             .unwrap_or_default();
         goal.end_to_end_ownership_history = previous
-            .map(|prev| prev.end_to_end_ownership_history.clone())
+            .map(|prev| {
+                if prev.end_to_end_ownership_history.is_empty() {
+                    prev.end_to_end_ownership.into_iter().collect()
+                } else {
+                    prev.end_to_end_ownership_history.clone()
+                }
+            })
             .unwrap_or_default();
         // Field-level merge, matching `merge_plan`: a write that revises one
         // assessment must not silently erase the others. Without this the
@@ -317,7 +520,11 @@ fn merge_plan(stored: &TodoPlan, incoming: Option<TodoPlan>) -> TodoPlan {
     if plan.understands_user_intent.is_none() {
         plan.understands_user_intent = stored.understands_user_intent;
     }
-    plan.understands_user_intent_history = stored.understands_user_intent_history.clone();
+    plan.understands_user_intent_history = if stored.understands_user_intent_history.is_empty() {
+        stored.understands_user_intent.into_iter().collect()
+    } else {
+        stored.understands_user_intent_history.clone()
+    };
     record_score_observation(
         &mut plan.understands_user_intent_history,
         plan.understands_user_intent,
@@ -465,22 +672,26 @@ fn build_todo_output(
         .iter()
         .filter(|todo| todo.status != "completed")
         .count();
-    let mut text = serde_json::to_string_pretty(&todos)?;
+    // Compact JSON: this result is retained in history and re-uploaded on
+    // every iteration, so pretty-print whitespace is pure token cost. The
+    // "\n\n<Label>:\n" separators below stay unambiguous because compact
+    // JSON contains no literal newlines outside escaped string content.
+    let mut text = serde_json::to_string(&todos)?;
     if plan != TodoPlan::default() {
         text.push_str("\n\nPlan:\n");
-        text.push_str(&serde_json::to_string_pretty(&plan)?);
+        text.push_str(&serde_json::to_string(&plan)?);
     }
     if !goals.is_empty() {
         text.push_str("\n\nGoals:\n");
-        text.push_str(&serde_json::to_string_pretty(&goals)?);
+        text.push_str(&serde_json::to_string(&goals)?);
     }
     if let Some(plan_change) = plan_change.as_ref() {
         text.push_str("\n\nPlan updates:\n");
-        text.push_str(&serde_json::to_string_pretty(plan_change)?);
+        text.push_str(&serde_json::to_string(plan_change)?);
     }
     if let Some(goal_changes) = goal_changes.as_ref().filter(|changes| !changes.is_empty()) {
         text.push_str("\n\nGoal updates:\n");
-        text.push_str(&serde_json::to_string_pretty(goal_changes)?);
+        text.push_str(&serde_json::to_string(goal_changes)?);
     }
     for continuation in continuations {
         text.push_str("\n\n");
@@ -568,6 +779,11 @@ fn default_todo_item_fields(fields: &mut serde_json::Map<String, Value>) {
     // Ignore every model-supplied shape (including malformed arrays) so it
     // cannot trigger a deserialization failure or forge confidence history.
     fields.insert("confidence_history".to_string(), Value::Array(Vec::new()));
+    // Providers often omit `completion_confidence` for non-completed items.
+    // Fill null before deserialization so the optional field has one stable
+    // representation. Completed items are still rejected below unless a
+    // score was explicitly supplied.
+    fields.entry("completion_confidence").or_insert(Value::Null);
     if let Some(blocked) = fields.get_mut("blocked_by") {
         match blocked {
             Value::String(raw) => {
@@ -595,8 +811,43 @@ fn default_todo_item_fields(fields: &mut serde_json::Map<String, Value>) {
     }
 }
 
+/// Prefer the canonical score key and drop legacy aliases before serde sees
+/// the object. Providers sometimes send both names in one object, which serde
+/// rejects as a duplicate field even though both describe the same score.
+fn canonicalize_score_alias(
+    fields: &mut serde_json::Map<String, Value>,
+    canonical: &str,
+    aliases: &[&str],
+) {
+    if !fields.contains_key(canonical)
+        && let Some(value) = aliases.iter().find_map(|alias| fields.get(*alias).cloned())
+    {
+        fields.insert(canonical.to_string(), value);
+    }
+    for alias in aliases {
+        fields.remove(*alias);
+    }
+}
+
+/// Score histories are tool-owned. Strip every model-supplied shape (including
+/// legacy aliases) before deserialization so malformed values cannot fail the
+/// write or forge a trajectory, then replace them with a fresh empty trail.
+fn strip_model_supplied_histories(
+    fields: &mut serde_json::Map<String, Value>,
+    canonical: &[&str],
+    legacy_aliases: &[&str],
+) {
+    for key in canonical.iter().chain(legacy_aliases.iter()) {
+        fields.remove(*key);
+    }
+    for key in canonical {
+        fields.insert((*key).to_string(), Value::Array(Vec::new()));
+    }
+}
+
 /// Normalize a goal object in place: stringify scalar `group` labels, since
-/// providers occasionally send them as numbers.
+/// providers occasionally send them as numbers, canonicalize score aliases,
+/// and drop model-supplied score histories.
 fn default_goal_fields(fields: &mut serde_json::Map<String, Value>) {
     if let Some(group) = fields.get_mut("group") {
         match group {
@@ -606,6 +857,15 @@ fn default_goal_fields(fields: &mut serde_json::Map<String, Value>) {
             _ => *group = Value::Null,
         }
     }
+    canonicalize_score_alias(fields, "closed_feedback_loop", &["hill_climbability"]);
+    strip_model_supplied_histories(
+        fields,
+        &[
+            "closed_feedback_loop_history",
+            "end_to_end_ownership_history",
+        ],
+        &["hill_climbability_history"],
+    );
 }
 
 /// Leniently normalize raw todo-tool arguments before strict deserialization.
@@ -672,6 +932,12 @@ pub(super) fn normalize_todo_input(input: Value) -> Value {
             *plan = json!({"understands_user_intent": n});
         }
         if let Some(fields) = plan.as_object_mut() {
+            canonicalize_score_alias(
+                fields,
+                "understands_user_intent",
+                &["alignment_score", "user_intention_alignment"],
+            );
+            strip_model_supplied_histories(fields, &["understands_user_intent_history"], &[]);
             for key in [
                 "alignment_score",
                 "user_intention_alignment",
@@ -845,9 +1111,9 @@ impl Tool for TodoTool {
         // deliberately handwritten. Never generate it from gate constants or
         // interpolate private thresholds, because that would teach the model
         // how to target the evaluator instead of reporting an honest assessment.
-        "Read or update structured todo items and optional goal-level assessments. For writes, each todo item must include id, content, status, priority, and confidence (0-100); include completion_confidence only when completed. Omit todos/plan/goals for a read.
+        "Read or update structured todo items and optional goal-level assessments. For writes, each todo item must include id, content, status, priority, and confidence (0-100); a completed item must also include completion_confidence (0-100), while non-completed items send null. Omit todos/plan/goals for a read.
 
-Calibrate scores to evidence, not to mood: `confidence` is the probability, given the evidence you hold now, that this item will be completed correctly. Raise it as checks pass and lower it when a check fails; do not park it at a safe middle. A number that does not move while work progresses is not an assessment."
+Calibrate scores to evidence, not to mood: `confidence` is the probability, given the evidence you hold now, that this item will be completed correctly. Raise it as checks pass and lower it when a check fails; do not park it at a safe middle. A number that does not move while work progresses is not an assessment. `completion_confidence` reports the checks actually run on the finished result; never copy the planning confidence into it as a substitute."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -857,7 +1123,7 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                 "intent": super::intent_schema_property(),
                 "todos": {
                     "type": "array",
-                    "description": "Todo list to save. Each item requires id, content, status, priority, and confidence (0-100); completed items may include completion_confidence. Use blocked_by for prerequisite todo IDs. Items cannot start or complete until all prerequisites are completed. Omit this field to retain the stored list or to perform a read-only call.",
+                    "description": "Todo items need id, content, status, priority, and confidence (0-100). Completed items need completion_confidence based on checks; keep unchecked work open and use null otherwise. Starting before an open blocked_by prerequisite is allowed with a warning; completing first is refused. Omit to retain or read the saved list.",
                     "items": {
                         "type": "object",
                         "required": ["content", "status", "priority", "id", "confidence"],
@@ -885,7 +1151,7 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                             "blocked_by": {
                                 "type": "array",
                                 "items": {"type": "string"},
-                                "description": "Optional prerequisite todo IDs from this same list. Dependencies must exist, cannot point to this item, and cannot form cycles. Keep dependent work pending or blocked until every prerequisite is completed."
+                                "description": "Optional prerequisite todo IDs from this same list. Dependencies must exist, cannot point to this item, and cannot form cycles. in_progress ahead of an open prerequisite is allowed (warning returned); completed ahead of one is refused with the exact fixes. Cancelled prerequisites satisfy the dependency."
                             },
                             "confidence": {
                                 "type": ["integer", "null"],
@@ -894,10 +1160,10 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                                 "description": "Probability, 0-100, that this item will be completed correctly given the evidence you hold now; null when unassessed. Raise it only as concrete checks pass, lower it when one fails, and reassess every time evidence changes rather than leaving a stale mid-range value."
                             },
                             "completion_confidence": {
-                                "type": "integer",
+                                "type": ["integer", "null"],
                                 "minimum": 0,
                                 "maximum": 100,
-                                "description": "Probability, 0-100, that this completed item is actually correct, judged against the checks or observations you ran (not against how finished it feels). Use only for completed items; it should track the specific validation performed."
+                                "description": "Required on every completed item, null otherwise. Probability, 0-100, that the completed result is actually correct, judged against concrete checks or observations actually run (not against how finished it feels). It should track the specific validation performed; a completed item cannot leave this empty or reuse the pre-work planning score."
                             }
                         }
                     }
@@ -911,10 +1177,10 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                             "description": "What the user actually wants: underlying reason and desired end state. Omit later to retain."
                         },
                         "understands_user_intent": {
-                            "type": "integer",
+                            "type": ["integer", "null"],
                             "minimum": 0,
                             "maximum": 100,
-                            "description": "0-100: how well you understand what the user actually wants. Score low when guessing at intent."
+                            "description": "0-100: how well you understand what the user actually wants. Score low when guessing at intent. Omit later to retain."
                         }
                     }
                 },
@@ -926,24 +1192,24 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                         "required": ["closed_feedback_loop", "feedback_loop"],
                         "properties": {
                             "group": {
-                                "type": "string",
+                                "type": ["string", "null"],
                                 "description": "Group label this goal describes. Omit or null for the ungrouped list."
                             },
                             "closed_feedback_loop": {
                                 "type": ["integer", "null"],
                                 "minimum": 0,
                                 "maximum": 100,
-                                "description": "0-100: how much of this goal's correctness the feedback_loop can verify on its own."
+                                "description": "0-100: how much of this goal's correctness the feedback_loop can verify on its own. Use null to retain."
                             },
                             "feedback_loop": {
-                                "type": "string",
-                                "description": "requirement-to-check process: an explicit observation or check for each requirement of this goal."
+                                "type": ["string", "null"],
+                                "description": "requirement-to-check process: an explicit observation or check for each requirement of this goal. Use null to retain."
                             },
                             "end_to_end_ownership": {
-                                "type": "integer",
+                                "type": ["integer", "null"],
                                 "minimum": 0,
                                 "maximum": 100,
-                                "description": "Completion-time 0-100: was the full intended user outcome delivered, with follow-through."
+                                "description": "Completion-time 0-100: was the full intended user outcome delivered, with follow-through. Use null to retain."
                             }
                         }
                     }
@@ -960,7 +1226,8 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                  {{\"todos\": [{{\"content\": \"...\", \"status\": \"pending\", \
                  \"priority\": \"medium\", \"id\": \"...\", \"confidence\": 80}}]}}. \
                  `todos` must be an array of objects (not a string), each item \
-                 needs content/status/priority/id, and scores must be numbers 0-100."
+                 needs content/status/priority/id, scores must be numbers 0-100, \
+                 and completed items also need completion_confidence."
                 )
             })?;
         validate_input_scores(&params)?;
@@ -969,9 +1236,17 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
         let operation = if is_write { "write" } else { "read" };
         let result = if is_write {
             // Goals/plan-only writes keep the stored todo list.
-            let previous = load_todos(&ctx.session_id)?;
+            let mut previous = load_todos(&ctx.session_id)?;
+            // Compare against a normalized baseline. A list persisted before
+            // satisfied dependencies were pruned would otherwise look "changed"
+            // on every write: the ownership gate would re-review every group,
+            // and an assessment-only write would echo a full todo list.
+            prune_satisfied_dependencies(&mut previous);
             let mut todos = params.todos.unwrap_or_else(|| previous.clone());
-            validate_todo_items(&mut todos)?;
+            // Only enforce the completed-item score on writes that actually
+            // include todos. Plan/goal-only updates inherit stored legacy
+            // completed items that may predate this requirement.
+            let dependency_warnings = validate_todo_items(&mut todos, writes_list)?;
             merge_confidence_history(&previous, &mut todos);
             (|| {
                 let stored_goals = load_goals(&ctx.session_id)?;
@@ -999,6 +1274,7 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                 }
                 let (observations, mut nudges) =
                     record_reframe_observations(&plan, &goals, &todos, &previous);
+                nudges.extend(dependency_warnings.iter().cloned());
                 // Assessment-only writes, especially quality-gate retries,
                 // should render the fields that changed instead of repeating an
                 // otherwise identical todo plan.

@@ -1,5 +1,86 @@
 use super::*;
 
+#[tokio::test]
+async fn workspace_download_returns_bounded_ranges_and_rejects_escape_paths() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let contents: Vec<u8> = (0..(2 * 1024 * 1024 + 37))
+        .map(|index| (index % 251) as u8)
+        .collect();
+    std::fs::write(workspace.join("bundle.zip"), &contents).unwrap();
+    let bridge = Bridge::default();
+
+    let request_range = |offset, byte_count| BridgeRequest {
+        action: "download_workspace_file".into(),
+        path: Some("bundle.zip".into()),
+        working_dir: Some(workspace.to_string_lossy().into_owned()),
+        offset: Some(offset),
+        byte_count: Some(byte_count),
+        ..BridgeRequest::default()
+    };
+    let first = bridge.download_workspace_file(&request_range(0, 1)).await;
+    assert_eq!(first["file_size"], contents.len());
+    assert_eq!(
+        STANDARD.decode(first["data"].as_str().unwrap()).unwrap(),
+        contents[..1]
+    );
+
+    let middle = bridge
+        .download_workspace_file(&request_range(1024 * 1024, 1024 * 1024 + 1))
+        .await;
+    assert_eq!(
+        STANDARD.decode(middle["data"].as_str().unwrap()).unwrap(),
+        contents[1024 * 1024..2 * 1024 * 1024]
+    );
+    let tail = bridge
+        .download_workspace_file(&request_range((2 * 1024 * 1024) as u64, 1024))
+        .await;
+    assert_eq!(
+        STANDARD.decode(tail["data"].as_str().unwrap()).unwrap(),
+        contents[2 * 1024 * 1024..]
+    );
+    assert_eq!(
+        bridge
+            .download_workspace_file(&request_range(contents.len() as u64 + 1, 10))
+            .await["ok"],
+        false
+    );
+    let escape = BridgeRequest {
+        path: Some("../outside.zip".into()),
+        ..request_range(0, 10)
+    };
+    assert_eq!(bridge.download_workspace_file(&escape).await["ok"], false);
+}
+
+#[tokio::test]
+async fn workspace_file_metadata_returns_size_without_contents_and_rejects_escape_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("report.pdf"), b"sample file bytes").unwrap();
+    let bridge = Bridge::default();
+    let request = BridgeRequest {
+        action: "workspace_file_metadata".into(),
+        path: Some("report.pdf".into()),
+        working_dir: Some(workspace.to_string_lossy().into_owned()),
+        ..BridgeRequest::default()
+    };
+
+    let metadata = bridge.workspace_file_metadata(&request).await;
+    assert_eq!(metadata["ok"], true);
+    assert_eq!(metadata["file_size"], b"sample file bytes".len());
+    assert!(metadata.get("data").is_none());
+
+    let escape = BridgeRequest {
+        path: Some("../outside.pdf".into()),
+        ..request
+    };
+    assert_eq!(bridge.workspace_file_metadata(&escape).await["ok"], false);
+}
+
 /// The shortcut launcher is built and installed beside `alphacode.exe`.
 /// That name also appears in `build.rs` (what gets compiled and staged) and
 /// in `scripts/install.ps1` (what gets copied). If the three drift apart,
@@ -231,6 +312,65 @@ fn session_bookmark_from_another_client_updates_owned_saved_state() {
     );
     assert!(returned.is_none());
     assert!(state.lock().unwrap().saved);
+}
+
+#[test]
+fn terminal_turn_events_reach_settlement_and_pause_generation_rate() {
+    let completed = Arc::new(Mutex::new(OwnedChat {
+        busy: true,
+        reply: "Hi! What can I help you with?".into(),
+        generation_started_at: Some(Instant::now() - Duration::from_secs(2)),
+        generation_output_tokens: 20,
+        ..Default::default()
+    }));
+    completed.lock().unwrap().mark_turn_started();
+    let returned = apply_owned_server_event(&completed, ServerEvent::Done { id: 7 });
+    assert!(
+        matches!(returned, Some(ServerEvent::Done { id: 7 })),
+        "Done was swallowed before the run loop could finish the turn"
+    );
+    {
+        let guard = completed.lock().unwrap();
+        assert!(guard.generation_started_at.is_none());
+        assert!(guard.busy);
+    }
+    completed.lock().unwrap().finish_response();
+    {
+        let guard = completed.lock().unwrap();
+        assert!(!guard.busy);
+        assert_eq!(guard.detail, "Response ready");
+        assert_eq!(guard.last_turn_outcome, Some("finished"));
+        assert_eq!(guard.reply, "Hi! What can I help you with?");
+    }
+
+    let cancelled = Arc::new(Mutex::new(OwnedChat {
+        busy: true,
+        reply: "Partial answer".into(),
+        generation_started_at: Some(Instant::now() - Duration::from_secs(2)),
+        generation_output_tokens: 20,
+        ..Default::default()
+    }));
+    cancelled.lock().unwrap().mark_turn_started();
+    let returned = apply_owned_server_event(&cancelled, ServerEvent::Interrupted);
+    assert!(
+        matches!(returned, Some(ServerEvent::Interrupted)),
+        "Interrupted was swallowed before the run loop could finish the turn"
+    );
+    {
+        let guard = cancelled.lock().unwrap();
+        assert!(guard.generation_started_at.is_none());
+        assert!(guard.busy);
+    }
+    cancelled.lock().unwrap().finish_turn(
+        "Interrupted",
+        Some("The response was interrupted before it finished.".into()),
+    );
+    {
+        let guard = cancelled.lock().unwrap();
+        assert!(!guard.busy);
+        assert_eq!(guard.last_turn_outcome, Some("cancelled"));
+        assert_eq!(guard.reply, "Partial answer");
+    }
 }
 
 #[test]
@@ -709,6 +849,34 @@ async fn shell_exec_respects_workspace_bounds_output_cap_and_timeout() {
     assert_eq!(timed_out["ok"], false);
 }
 
+/// A grandchild that inherits stdout must not keep shell_exec alive past
+/// its timeout: the whole process group is killed and the pipe drain is
+/// bounded, while output already produced is still returned.
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_exec_timeout_kills_grandchild_holding_stdout() {
+    let temp = tempfile::tempdir().unwrap();
+    let started = std::time::Instant::now();
+    let res = shell_exec_in_workspace(
+        temp.path(),
+        "(sleep 10; echo late) & echo early; sleep 10",
+        Some(500),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["timed_out"], true);
+    assert!(
+        res["stdout"].as_str().unwrap_or("").contains("early"),
+        "buffered output survives the kill: {res}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "grandchild held the call for {:?}",
+        started.elapsed()
+    );
+}
+
 #[test]
 fn real_metrics_and_structured_live_events_are_tracked_without_fakes() {
     assert_eq!(compute_tokens_per_sec(0, Duration::from_secs(2)), 0.0);
@@ -784,6 +952,7 @@ fn real_metrics_and_structured_live_events_are_tracked_without_fakes() {
             name: "read".into(),
             output: "pub fn run()".into(),
             error: None,
+            metadata: None,
         },
     );
     assert_eq!(state.lock().unwrap().live_tools[0].status, "done");
@@ -818,6 +987,179 @@ fn real_metrics_and_structured_live_events_are_tracked_without_fakes() {
         assert_eq!(guard.last_context_tokens, 1600);
         assert!(guard.tokens_per_sec > 0.0);
     }
+}
+
+#[test]
+fn gui_generation_rate_excludes_first_token_wait_and_tool_time() {
+    let state = Arc::new(Mutex::new(OwnedChat {
+        turn_started_at: Some(Instant::now() - Duration::from_secs(30)),
+        api_call_started_at: Some(Instant::now() - Duration::from_secs(30)),
+        ..OwnedChat::default()
+    }));
+
+    apply_owned_server_event(
+        &state,
+        ServerEvent::TextDelta {
+            text: "x".repeat(400),
+        },
+    );
+    {
+        let guard = state.lock().unwrap();
+        assert!(guard.generation_rate_estimated);
+        assert!(guard.tokens_per_sec > 0.0);
+        assert!(
+            guard.tokens_per_sec > 100.0,
+            "first-token wait leaked into rate"
+        );
+    }
+
+    apply_owned_server_event(
+        &state,
+        ServerEvent::ToolStart {
+            id: "t".into(),
+            name: "read".into(),
+        },
+    );
+    assert!(state.lock().unwrap().generation_started_at.is_none());
+    apply_owned_server_event(
+        &state,
+        ServerEvent::KvCacheRequest {
+            system_static_hash: 0,
+            tools_hash: 0,
+            messages_hash: 0,
+            message_hashes: Vec::new(),
+            message_count: 0,
+            tool_count: 0,
+            system_static_chars: 0,
+            tools_json_chars: 0,
+            messages_json_chars: 0,
+            ephemeral_hash: None,
+            ephemeral_chars: 0,
+            ephemeral_message_count: 0,
+        },
+    );
+    apply_owned_server_event(
+        &state,
+        ServerEvent::TokenUsage {
+            input: 10,
+            output: 20,
+            cache_read_input: None,
+            cache_creation_input: None,
+        },
+    );
+    apply_owned_server_event(
+        &state,
+        ServerEvent::TokenUsage {
+            input: 10,
+            output: 25,
+            cache_read_input: None,
+            cache_creation_input: None,
+        },
+    );
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.generation_output_tokens, 125);
+    assert!(!guard.generation_rate_estimated);
+}
+
+#[test]
+fn live_reply_segments_split_after_tool_calls() {
+    let state = Arc::new(Mutex::new(OwnedChat {
+        busy: true,
+        ..OwnedChat::default()
+    }));
+    apply_owned_server_event(
+        &state,
+        ServerEvent::TextDelta {
+            text: "Checking files.".into(),
+        },
+    );
+    assert_eq!(
+        state.lock().unwrap().visible_reply_segments(),
+        strings(["Checking files."])
+    );
+    apply_owned_server_event(
+        &state,
+        ServerEvent::ToolStart {
+            id: "call_1".into(),
+            name: "read".into(),
+        },
+    );
+    apply_owned_server_event(
+        &state,
+        ServerEvent::ToolDone {
+            id: "call_1".into(),
+            name: "read".into(),
+            output: "ok".into(),
+            error: None,
+            metadata: None,
+        },
+    );
+    apply_owned_server_event(
+        &state,
+        ServerEvent::TextDelta {
+            text: "All fixed.".into(),
+        },
+    );
+    let owned = state.lock().unwrap();
+    assert_eq!(
+        owned.visible_reply_segments(),
+        strings(["Checking files.", "All fixed."])
+    );
+    assert_eq!(owned.reply, "Checking files.\n\nAll fixed.");
+    let update = owned.live_update();
+    assert_eq!(
+        update["live_replies"],
+        json!(["Checking files.", "All fixed."])
+    );
+    // Dedup: segments carry the text, so the flat copy is omitted
+    // from the 25 Hz live update (status snapshots keep both).
+    assert!(update.get("live_reply").is_none(), "{update}");
+}
+
+#[test]
+fn live_update_keeps_flat_reply_when_segments_empty_and_dedups_tool_args() {
+    let mut owned = OwnedChat {
+        busy: true,
+        ..OwnedChat::default()
+    };
+    // Explicit-clear signal survives: no segments, flat form sent.
+    let update = owned.live_update();
+    assert_eq!(update["live_reply"], "");
+    assert_eq!(update["live_replies"], json!([]));
+
+    owned.live_tools.push(LiveToolCall {
+        id: "call_1".into(),
+        name: "read".into(),
+        args_raw: "{\"path\":\"x.rs\"}".into(),
+        args: Some(json!({"path": "x.rs"})),
+        output: String::new(),
+        error: None,
+        metadata: None,
+        status: "running".into(),
+    });
+    owned.live_tools.push(LiveToolCall {
+        id: "call_2".into(),
+        name: "bash".into(),
+        args_raw: "{\"command\":\"ls\"}".into(),
+        args: None,
+        output: String::new(),
+        error: None,
+        metadata: None,
+        status: "pending".into(),
+    });
+    let update = owned.live_update();
+    // Parsed args present: raw duplicate omitted. Absent: raw kept
+    // as the frontend's fallback.
+    assert!(
+        update["live_tools"][0].get("args_raw").is_none(),
+        "{update}"
+    );
+    assert_eq!(update["live_tools"][0]["args"]["path"], "x.rs");
+    assert_eq!(update["live_tools"][1]["args_raw"], "{\"command\":\"ls\"}");
+}
+
+fn strings<const N: usize>(values: [&str; N]) -> Vec<String> {
+    values.into_iter().map(str::to_string).collect()
 }
 
 #[test]
@@ -1547,7 +1889,7 @@ fn save_upload_enforces_cap_and_validates_names_and_ids() {
         )
         .is_err()
     );
-    // Non-CAD extensions are refused; traversal in the file name is
+    // Unapproved extensions are refused; traversal in the file name is
     // stripped to a bare name inside the session directory.
     assert!(
         save_upload_chunk(
@@ -1581,6 +1923,53 @@ fn save_upload_enforces_cap_and_validates_names_and_ids() {
         "unexpected path: {}",
         stripped["path"]
     );
+    let preserved_archive = save_upload_chunk(
+        root,
+        "session_1",
+        "up-archive",
+        "bundle.7z",
+        0,
+        1,
+        &upload_b64(b"archive bytes"),
+        cap,
+    )
+    .unwrap();
+    assert!(
+        preserved_archive["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("session_1/bundle.7z")
+    );
+    for (index, name) in [
+        "bundle.zip",
+        "bundle.tar",
+        "bundle.gz",
+        "bundle.tgz",
+        "bundle.tar.bz2",
+        "bundle.tar.xz",
+        "bundle.tar.zst",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let result = save_upload_chunk(
+            root,
+            "session_1",
+            &format!("up-compressed-{index}"),
+            name,
+            0,
+            1,
+            &upload_b64(b"compressed archive bytes"),
+            cap,
+        )
+        .unwrap();
+        assert!(
+            result["path"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("session_1/{name}"))
+        );
+    }
     // Malformed chunks are refused: bad base64, short non-final chunk,
     // and an index outside the declared count.
     assert!(

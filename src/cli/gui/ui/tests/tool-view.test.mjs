@@ -22,6 +22,13 @@ test('failures keep the cause and recovery hint without bridge wrappers', () => 
   });
 });
 
+test('tool output paths identify workspace files for a response handoff', () => {
+  assert.deepEqual(m.toolTouchedFilePaths({ path: 'index.html' }, 'Wrote style.css'), [
+    'index.html', 'style.css',
+  ]);
+  assert.deepEqual(m.toolTouchedFilePaths({ path: '../private.html' }, 'Saved ../secret.html'), []);
+});
+
 test('browser summaries expose the action and explicit target tab', () => {
   assert.deepEqual(m.toolSummary('browser', { action: 'get_content', tab_id: 14 }, ''), {
     text: 'get content', meta: 'tab 14',
@@ -78,6 +85,61 @@ test('file label and action', () => {
   assert.equal(m.fileLabel({}).name, 'file');
   assert.equal(m.codeAction('MultiEdit'), 'edit');
   assert.equal(m.codeAction('apply_patch'), 'patch');
+});
+
+test('artifact paths are saved outputs or explicitly presented deliverables', () => {
+  assert.deepEqual(m.savedItemPaths('![Generated image](/workspace/.alphacode/generated-images/generated-123.png)\n\nSaved image: /workspace/.alphacode/generated-images/generated-123.png', 'image_generation'), [
+    '/workspace/.alphacode/generated-images/generated-123.png',
+  ]);
+  assert.deepEqual(m.savedItemPaths('Saved image: C:\\project\\chart.png\nSaved file: /tmp/out.txt\nSaved file: reports/summary.md', 'image_generation'), [
+    'C:\\project\\chart.png',
+  ]);
+  assert.deepEqual(m.savedItemPaths('Saved file: src/app.rs', 'apply_patch'), []);
+  assert.deepEqual(m.savedItemPaths('Saved file: /tmp/browser-capture.png', 'browser'), []);
+  assert.deepEqual(m.savedItemPaths('Saved file: reports/summary.md', 'write'), []);
+  assert.deepEqual(m.savedItemPaths('Saved file: reports/summary.md'), []);
+  assert.deepEqual(m.deliverablePathsFromText('Download the [final report](reports/final.pdf) or open `outputs/chart.png`.'), [
+    'reports/final.pdf',
+  ]);
+  assert.deepEqual(m.deliverablePathsFromText('I updated `src/App.tsx` and `src/index.css`.'), []);
+  assert.deepEqual(m.deliverablePathsFromText('Created the report `artifacts/summary.md` for you.'), ['artifacts/summary.md']);
+  assert.deepEqual(m.deliverablePathsFromText('Created file `artifacts/build-output` for you.'), ['artifacts/build-output']);
+  assert.deepEqual(m.deliverablePathsFromText('Created file: `LICENSE` for you.'), ['LICENSE']);
+  assert.deepEqual(m.deliverablePathsFromText('Saved to `LICENSE`.'), ['LICENSE']);
+  assert.deepEqual(m.deliverablePathsFromText('Here is your file: `LICENSE`.'), ['LICENSE']);
+  assert.deepEqual(m.deliverablePathsFromText('I created the file for you.'), []);
+  assert.deepEqual(m.deliverablePathsFromText('Download [the guide](Output Files/USER GUIDE).'), ['Output Files/USER GUIDE']);
+  assert.deepEqual(m.deliverablePathsFromText('Saved to `Output Files/USER GUIDE`.'), ['Output Files/USER GUIDE']);
+  assert.deepEqual(m.deliverablePathsFromText('Created the report `reports/final report.pdf` for you.'), ['reports/final report.pdf']);
+  assert.deepEqual(m.deliverablePathsFromText('I opened `reports/internal notes.md` to check the project.'), []);
+  assert.deepEqual(m.deliverablePathsFromText('[Open in workspace](#workspace-file:reports%2Ffinal.pdf)'), ['reports/final.pdf']);
+  assert.deepEqual(m.deliverablePathsFromText('See [README.md](README.md) and [notes](notes.txt) for the background.'), []);
+  assert.deepEqual(m.deliverablePathsFromText('The scan is documented in [scan details](reports/scan-details.md).'), []);
+  assert.deepEqual(m.deliverablePathsFromText('I opened `reports/internal-notes.md` to check the project.'), []);
+  assert.deepEqual(m.deliverablePathsFromText('Download the report. For details, see [README.md](README.md).'), []);
+  assert.deepEqual(m.deliverablePathsFromText('I generated a summary, then updated `reports/internal-notes.md` while checking the project.'), []);
+  assert.deepEqual(m.deliverablePathsFromText('Here is the file for you: `deliverables/summary.txt`.'), ['deliverables/summary.txt']);
+  assert.deepEqual(m.deliverablePathsFromText('Generated files:\n\n- `reports/summary.csv`\n- [Chart](artifacts/chart.png)'), [
+    'reports/summary.csv', 'artifacts/chart.png',
+  ]);
+  assert.deepEqual(m.deliverablePathsFromText('Files changed:\n- `src/App.tsx`\n- `src/index.css`'), []);
+  assert.deepEqual(m.deliverablePathsFromText('![Generated preview](artifacts/preview.png)'), ['artifacts/preview.png']);
+  assert.deepEqual(m.deliverablePathsFromText('Download the archives: `deliverables/source.tar.bz2`, `deliverables/source.tar.xz`, and `deliverables/source.tar.zst`.'), [
+    'deliverables/source.tar.bz2', 'deliverables/source.tar.xz', 'deliverables/source.tar.zst',
+  ]);
+});
+
+test('assistant-rendered image paths become artifacts without capturing inline or remote images', () => {
+  assert.deepEqual(m.assistantImageArtifactPaths([
+    'reports/preview.png',
+    'reports\\preview.png',
+    'reports/Preview.png',
+    'data:image/png;base64,abc',
+    'https://example.test/preview.png',
+    'blob:http://localhost/preview',
+    '../outside.png',
+  ]), ['reports/preview.png', 'reports/Preview.png']);
+  assert.deepEqual(m.assistantImageArtifactPaths(undefined), []);
 });
 
 test('collapsed summaries say what each call did', () => {

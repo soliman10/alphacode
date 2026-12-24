@@ -142,9 +142,43 @@ fn lock_log_state() -> std::sync::MutexGuard<'static, LogState> {
 /// Whether verbose diagnostics are enabled for this process.
 ///
 /// Presence is sufficient; even a non-Unicode value should enable tracing.
+///
+/// Read once per process, like the other environment gates here: this is
+/// consulted on hot paths (per turn iteration, per structured event), and
+/// the environment is process configuration. Setting or clearing the
+/// variable after the first check no longer takes effect until restart.
+static TRACE_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRACE_ENV_READ: std::sync::Once = std::sync::Once::new();
+
 #[inline]
 pub fn trace_enabled() -> bool {
-    std::env::var_os("ALPHACODE_TRACE").is_some()
+    TRACE_ENV_READ.call_once(|| {
+        if std::env::var_os("ALPHACODE_TRACE").is_some() {
+            TRACE_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    TRACE_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Enable verbose diagnostics for this process (the `--trace` flag).
+///
+/// The flag is parsed after logging starts, so this must be able to turn
+/// tracing on even if `trace_enabled` was already consulted; a plain
+/// read-once latch would silently ignore the flag in that case.
+pub fn enable_trace() {
+    crate::alphacode_core::env::set_var("ALPHACODE_TRACE", "1");
+    TRACE_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether an event at `level` would actually be written right now: a
+/// logger is active and the level is not gated off.
+///
+/// Callers that build an owned field vector (or other payload) purely to
+/// hand to [`event`] should check this first, so the disabled path does
+/// not pay for clones that would only be discarded.
+#[inline]
+pub fn level_enabled(level: LogLevel) -> bool {
+    logging_enabled() && level.is_enabled()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -463,7 +497,18 @@ pub fn init() {
     if !CLEANUP_STARTED.swap(true, Ordering::SeqCst) {
         std::thread::Builder::new()
             .name("alphacode-log-cleanup".to_string())
-            .spawn(cleanup_old_logs)
+            .spawn(|| {
+                // Detached one-shot thread: a recovered panic here
+                // must not mark the session crashed, and the failure
+                // should be visible rather than vanish with the thread.
+                let result = {
+                    let _guard = crate::alphacode_core::panic_util::suppress_panic_output();
+                    std::panic::catch_unwind(cleanup_old_logs)
+                };
+                if result.is_err() {
+                    eprintln!("alphacode logger cleanup panicked; stale logs retained");
+                }
+            })
             .ok();
     }
 
@@ -482,6 +527,26 @@ pub fn flush() {
     }
 }
 
+/// Non-blocking [`flush`] for panic-hook and signal paths.
+///
+/// If the panic being reported happened while the log lock was held (for
+/// example inside a log call), the blocking `flush` would deadlock the
+/// hook and hang the process instead of crashing. `try_flush` skips the
+/// flush in that case — buffered lines may be lost, which is strictly
+/// better than never exiting — and recovers a poisoned lock the same
+/// way the blocking path does. Returns whether the flush ran.
+pub fn try_flush() -> bool {
+    let mut state = match LOG_STATE.try_lock() {
+        Ok(state) => state,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    if let Some(logger) = state.logger.as_mut() {
+        logger.flush();
+    }
+    true
+}
+
 /// Background thread that flushes the log buffer on a fixed interval.
 ///
 /// The buffer is also flushed inline whenever a write happens more than
@@ -496,7 +561,16 @@ fn spawn_flush_thread() {
             .spawn(|| {
                 loop {
                     std::thread::sleep(FLUSH_INTERVAL);
-                    flush();
+                    // Detached, process-lifetime thread: a panic in one
+                    // flush must not silently end periodic flushing.
+                    // Report via stderr, not the logger that just failed.
+                    let result = {
+                        let _guard = crate::alphacode_core::panic_util::suppress_panic_output();
+                        std::panic::catch_unwind(flush)
+                    };
+                    if result.is_err() {
+                        eprintln!("alphacode logger flush panicked; continuing");
+                    }
                 }
             })
             .ok();
@@ -661,7 +735,7 @@ where
     V: ToString,
     I: IntoIterator<Item = (K, V)>,
 {
-    if !logging_enabled() || !level.is_enabled() {
+    if !level_enabled(level) {
         return;
     }
     write_level(level, &format_structured_event(event, fields));
@@ -678,7 +752,7 @@ pub fn event_rate_limited<K, V, I>(
     V: ToString,
     I: IntoIterator<Item = (K, V)>,
 {
-    if !logging_enabled() || !level.is_enabled() {
+    if !level_enabled(level) {
         return;
     }
 

@@ -19,6 +19,7 @@ use crate::alphacode_tui::tui::layout_utils;
 use crate::alphacode_tui::tui::session_facts;
 use ratatui::{prelude::*, style::Modifier, widgets::Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 #[path = "ui_composer_chrome.rs"]
 mod composer_chrome;
@@ -59,10 +60,20 @@ fn composer_mode(input: &str, is_remote_mode: bool) -> ComposerMode {
 
 fn shell_mode_hint(mode: ComposerMode) -> Option<&'static str> {
     match mode {
-        ComposerMode::ShellLocal => Some("  \u{2699} shell \u{00b7} \u{23ce} Enter runs locally"),
-        ComposerMode::ShellRemote => {
-            Some("  \u{2699} shell \u{00b7} \u{23ce} Enter runs on server")
+        ComposerMode::ShellLocal => {
+            Some("  \u{2699} Shell mode \u{00b7} Enter runs this command on your machine")
         }
+        ComposerMode::ShellRemote => {
+            Some("  \u{2699} Shell mode \u{00b7} Enter runs this command on the connected server")
+        }
+        _ => None,
+    }
+}
+
+fn compact_shell_mode_hint(mode: ComposerMode) -> Option<&'static str> {
+    match mode {
+        ComposerMode::ShellLocal => Some("  \u{2699} Local · Enter runs here"),
+        ComposerMode::ShellRemote => Some("  \u{2699} Server · Enter runs there"),
         _ => None,
     }
 }
@@ -156,9 +167,9 @@ fn input_prompt(mode: ComposerMode) -> (&'static str, Color) {
 
 #[cfg(test)]
 pub(crate) fn input_prompt_len(app: &dyn TuiState, _next_prompt: usize) -> usize {
-    input_prompt(composer_mode(app.input(), app.is_remote_mode()))
-        .0
-        .len()
+    unicode_width::UnicodeWidthStr::width(
+        input_prompt(composer_mode(app.input(), app.is_remote_mode())).0,
+    )
 }
 
 pub(crate) fn next_input_prompt_number(app: &dyn TuiState) -> usize {
@@ -188,7 +199,9 @@ enum PendingFeedbackKind {
 }
 
 fn format_stream_tokens(tokens: u64) -> String {
-    if tokens >= 1_000_000 {
+    // Keep rounded thousands from displaying as "1000k" immediately before
+    // the million-scale representation begins.
+    if tokens >= 999_500 {
         format!("{:.1}M", tokens as f64 / 1_000_000.0)
     } else if tokens >= 1_000 {
         format!("{:.0}k", tokens as f64 / 1_000.0)
@@ -205,7 +218,7 @@ fn occasional_session_history_warning(
     elapsed_secs: u64,
 ) -> Option<String> {
     let context_limit = context_limit.and_then(|limit| u64::try_from(limit).ok());
-    let token_threshold = context_limit.unwrap_or(250_000).max(1);
+    let token_threshold = context_limit.unwrap_or(100_000).max(1);
 
     if total_tokens < token_threshold || width < 64 {
         return None;
@@ -242,11 +255,11 @@ fn occasional_session_history_warning(
 
 fn connection_phase_label(phase: &ConnectionPhase) -> String {
     match phase {
-        ConnectionPhase::Authenticating => "refreshing auth".to_string(),
+        ConnectionPhase::Authenticating => "refreshing sign-in".to_string(),
         ConnectionPhase::Connecting => "connecting".to_string(),
         ConnectionPhase::SendingRequest => "working".to_string(),
         ConnectionPhase::WaitingForResponse => "waiting for response".to_string(),
-        ConnectionPhase::Streaming => "streaming".to_string(),
+        ConnectionPhase::Streaming => "responding".to_string(),
         ConnectionPhase::Retrying { attempt, max } => format!("retrying {}/{}", attempt, max),
     }
 }
@@ -325,12 +338,6 @@ fn transport_context_labels(app: &dyn TuiState) -> Vec<String> {
             .filter(|conn| !conn.is_empty()),
         app.upstream_provider(),
     )
-}
-
-fn append_transport_context(status_text: &mut String, app: &dyn TuiState) {
-    for label in transport_context_labels(app) {
-        status_text.push_str(&format!(" · {}", label));
-    }
 }
 
 fn streaming_liveness_label(
@@ -570,10 +577,7 @@ fn fit_status_segments(segments: &[StatusSegment], max_width: usize) -> Line<'st
 /// `42%` when the context window is known, the raw token count otherwise.
 fn idle_context_fragment(app: &dyn TuiState, input_tokens: u64) -> String {
     match crate::alphacode_tui::tui::known_context_limit(app.context_limit()) {
-        Some(limit) => {
-            let pct = ((input_tokens as f64 / limit as f64) * 100.0).round() as u64;
-            format!("{}%", pct.min(999))
-        }
+        Some(limit) => super::status_support::format_context_percent(input_tokens, limit),
         _ => format_stream_tokens(input_tokens),
     }
 }
@@ -918,43 +922,36 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
         } else {
             format!("{}s", secs)
         };
-        if area.width < 24 {
-            Line::from(Span::styled(
-                format!("Retry {time_str}"),
-                Style::default().fg(warning_color()).bold(),
-            ))
-        } else {
-            Line::from(vec![
-                Span::styled(spinner, Style::default().fg(warning_color())),
-                Span::styled(
-                    format!(" Retrying in {time_str}{queued_suffix}"),
-                    Style::default().fg(warning_color()),
-                ),
-            ])
-        }
+        Line::from(streaming_status_spans(
+            spinner,
+            vec![
+                StatusSegment::new(2, format!("Retrying in {time_str}"), warning_color())
+                    .short(format!("Retry {time_str}"))
+                    .bold(),
+            ],
+            queued_suffix_for_segment(&queued_suffix),
+            area.width as usize,
+        ))
     } else if processing {
         let spinner = super::activity_indicator(elapsed, 12.5);
 
         match status {
             ProcessingStatus::Idle => Line::from(""),
-            ProcessingStatus::Sending => {
-                let mut spans = vec![
-                    Span::styled(spinner, Style::default().fg(ai_color())),
-                    Span::styled(
-                        format!(" Sending… {}", format_elapsed(elapsed)),
-                        Style::default().fg(dim_color()),
-                    ),
-                ];
-                push_queued_suffix(&mut spans, &queued_suffix);
-                Line::from(spans)
-            }
+            ProcessingStatus::Sending => Line::from(streaming_status_spans(
+                spinner,
+                vec![
+                    StatusSegment::new(
+                        2,
+                        format!("Sending… {}", format_elapsed(elapsed)),
+                        dim_color(),
+                    )
+                    .short("Sending…"),
+                ],
+                queued_suffix_for_segment(&queued_suffix),
+                area.width as usize,
+            )),
             ProcessingStatus::Connecting(ref phase) => {
-                let mut label = format!(
-                    " {}… {}",
-                    connection_phase_label(phase),
-                    format_elapsed(elapsed)
-                );
-                append_transport_context(&mut label, app);
+                let phase_label = connection_phase_label(phase);
                 // "Suspiciously long" is measured per connection attempt, not
                 // across the whole turn, so later round-trips don't immediately
                 // render yellow just because the turn has been running a while.
@@ -974,12 +971,23 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
                     }
                     _ => dim_color(),
                 };
-                let mut spans = vec![
-                    Span::styled(spinner, Style::default().fg(ai_color())),
-                    Span::styled(label, Style::default().fg(label_color)),
+                let mut segments = vec![
+                    StatusSegment::new(
+                        2,
+                        format!("{phase_label}… {}", format_elapsed(elapsed)),
+                        label_color,
+                    )
+                    .short(phase_label),
                 ];
-                push_queued_suffix(&mut spans, &queued_suffix);
-                Line::from(spans)
+                for label in transport_context_labels(app) {
+                    segments.push(StatusSegment::new(7, label, dim_color()));
+                }
+                Line::from(streaming_status_spans(
+                    spinner,
+                    segments,
+                    queued_suffix_for_segment(&queued_suffix),
+                    area.width as usize,
+                ))
             }
             ProcessingStatus::Thinking(_start) => {
                 let mut segments = vec![
@@ -1325,12 +1333,14 @@ pub(super) fn draw_status(frame: &mut Frame, app: &dyn TuiState, area: Rect, pen
         && !app.swarm_panel_focused()
         && super::last_resolved_chat_scroll() < super::last_max_scroll()
     {
+        let key = app.scroll_page_down_key_label();
         let hint = if line.width() == 0 {
-            "PgDn toward latest"
+            format!("{key} toward latest")
         } else {
-            " · PgDn toward latest"
+            format!(" · {key} toward latest")
         };
-        if usize::from(area.width) >= line.width() + hint.len() {
+        let hint_width = UnicodeWidthStr::width(hint.as_str());
+        if usize::from(area.width) >= line.width() + hint_width {
             let mut line = line;
             line.spans
                 .push(Span::styled(hint, Style::default().fg(queued_color())));
@@ -1379,9 +1389,11 @@ pub(super) use pending_feedback::{
 #[path = "ui_input/status_layout.rs"]
 mod status_layout;
 pub(super) use status_layout::centered_line_offset;
+#[cfg(test)]
+use status_layout::push_queued_suffix;
 use status_layout::{
-    cache_miss_label, generation_rate_segment, push_queued_suffix, queued_suffix_for_segment,
-    streaming_status_spans, truncate_line_with_ellipsis,
+    cache_miss_label, generation_rate_segment, queued_suffix_for_segment, streaming_status_spans,
+    truncate_line_with_ellipsis,
 };
 
 #[path = "ui_input/notifications.rs"]

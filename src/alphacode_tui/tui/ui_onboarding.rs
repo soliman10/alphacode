@@ -39,7 +39,7 @@ fn push_esc_skip_hint(lines: &mut Vec<Line<'static>>, align: Alignment) {
     lines.push(Line::from(""));
     lines.push(
         Line::from(Span::styled(
-            "Esc to skip onboarding (log in later with /login).",
+            "Esc to skip for now — you can always log in later with /login.",
             Style::default().fg(dim_color()),
         ))
         .alignment(align),
@@ -143,6 +143,11 @@ fn continue_pill_line(focused: bool, align: Alignment) -> Line<'static> {
     Line::from(lozenge_pill_spans("Continue", focused)).alignment(align)
 }
 
+/// Explain the keyboard controls that operate onboarding's selectable pills.
+fn push_pill_controls_hint(lines: &mut Vec<Line<'static>>, hint: &'static str, align: Alignment) {
+    lines.push(Line::from(Span::styled(hint, Style::default().fg(dim_color()))).alignment(align));
+}
+
 /// The summary-screen action row: "Continue" (imports everything, preselected)
 /// next to "Import less" (opens the per-login checkbox list) and "Telemetry
 /// settings" (opens the telemetry sub-page).
@@ -223,7 +228,7 @@ fn telemetry_settings_lines(
     }
     lines.push(
         Line::from(Span::styled(
-            "Esc turns telemetry off. Change this later with /telemetry.",
+            "Esc turns telemetry off. You can change this anytime with /telemetry.",
             dim,
         ))
         .alignment(align),
@@ -368,7 +373,7 @@ fn import_two_column_lines(
 /// informing the user.
 fn telemetry_footer_line() -> Line<'static> {
     Line::from(Span::styled(
-        "Privacy controls - /telemetry to review or change",
+        "You’re in control — review or change privacy settings anytime with /telemetry",
         Style::default()
             .fg(dim_color())
             .add_modifier(Modifier::ITALIC),
@@ -382,9 +387,9 @@ fn welcome_title_line() -> Line<'static> {
     Line::from(vec![
         Span::styled(
             "\u{2500}\u{2500}\u{2500} ",
-            Style::default().fg(rgb(60, 68, 90)),
+            Style::default().fg(rgb(78, 90, 108)),
         ),
-        Span::styled("Welcome to ", Style::default().fg(rgb(180, 200, 220))),
+        Span::styled("Welcome to ", Style::default().fg(rgb(214, 224, 236))),
         Span::styled(
             "alphacode",
             Style::default()
@@ -393,7 +398,7 @@ fn welcome_title_line() -> Line<'static> {
         ),
         Span::styled(
             " \u{2500}\u{2500}\u{2500}",
-            Style::default().fg(rgb(60, 68, 90)),
+            Style::default().fg(rgb(78, 90, 108)),
         ),
     ])
     .alignment(Alignment::Center)
@@ -539,7 +544,7 @@ fn welcome_body_lines(app: &dyn TuiState) -> Vec<Line<'static>> {
                 None => {
                     lines.push(
                         Line::from(Span::styled(
-                            "First, log in to get started.",
+                            "Let’s get you set up in under a minute.",
                             Style::default()
                                 .fg(welcome_accent())
                                 .add_modifier(Modifier::BOLD),
@@ -548,7 +553,7 @@ fn welcome_body_lines(app: &dyn TuiState) -> Vec<Line<'static>> {
                     );
                     lines.push(
                         Line::from(Span::styled(
-                            "Press Enter to pick who to log in with (OpenAI, Anthropic, and more).",
+                            "Press Enter to choose a provider (OpenAI, Anthropic, and more) and start chatting.",
                             Style::default().fg(dim_color()),
                         ))
                         .alignment(align),
@@ -587,6 +592,7 @@ fn welcome_body_lines(app: &dyn TuiState) -> Vec<Line<'static>> {
                     lines.extend(import_summary_lines(&prompt));
                     lines.push(Line::from(""));
                     lines.push(import_summary_pills_line(prompt.summary_pill, align));
+                    push_pill_controls_hint(&mut lines, "Arrows/Tab choose · Enter confirm", align);
                 }
                 Some(prompt) => {
                     // Choose mode: a short "Import:" label, the Continue pill,
@@ -612,6 +618,11 @@ fn welcome_body_lines(app: &dyn TuiState) -> Vec<Line<'static>> {
                     // Per-login rows: each provider has a Yes/No choice, "Yes"
                     // (import) lit by default. Up/down move, Left/Right flip.
                     lines.extend(import_two_column_lines(&prompt));
+                    push_pill_controls_hint(
+                        &mut lines,
+                        "↑↓ move · ←→ set · Space toggle · Enter import",
+                        align,
+                    );
                 }
             }
             push_esc_skip_hint(&mut lines, align);
@@ -632,6 +643,7 @@ fn welcome_body_lines(app: &dyn TuiState) -> Vec<Line<'static>> {
             // Rounded Yes/No lozenge pills; the selection is shown visually (the
             // filled capsule), so no instruction sentence is needed.
             lines.push(yes_no_pill_line(yes_highlighted, align));
+            push_pill_controls_hint(&mut lines, "Arrows/Tab choose · Enter confirm", align);
             // The Esc hint below already says you can log in later with /login,
             // so we don't repeat a "choose No to skip" line here.
             push_esc_skip_hint(&mut lines, align);
@@ -657,6 +669,7 @@ fn welcome_body_lines(app: &dyn TuiState) -> Vec<Line<'static>> {
             // Rounded Yes/No pills; selection shown visually so the hint stays
             // short. The countdown line below already explains the default.
             lines.push(yes_no_pill_line(yes_highlighted, align));
+            push_pill_controls_hint(&mut lines, "Arrows/Tab choose · Enter confirm", align);
             lines.push(Line::from(""));
             lines.push(
                 Line::from(Span::styled(
@@ -750,39 +763,56 @@ pub(super) fn draw_onboarding_welcome(frame: &mut Frame, app: &dyn TuiState, are
     let body_h = body.len().min(u16::MAX as usize) as u16;
     if area.width < 60 || area.height < 18 || body_h.saturating_add(6) > area.height {
         // Too small for the full treatment: fall back to a minimal welcome.
-        let mut lines = vec![welcome_title_line()];
-        lines.extend(body);
-        // Keep the escape hatch visible when the phase body overflows.
-        let hint_height = u16::from(area.height > 2);
-        let body_area = Rect {
-            height: area.height.saturating_sub(hint_height),
-            ..area
+        let title = if area.height <= 1 {
+            ""
+        } else {
+            "Welcome to alphacode"
         };
-        let lines = lines
-            .into_iter()
-            .filter(|line| line.width() > 0)
-            .collect::<Vec<_>>();
-        let lines = super::markdown::wrap_lines(lines, usize::from(area.width.max(1)));
-        frame.render_widget(Paragraph::new(lines), body_area);
-        if hint_height > 0 {
+        let footer = if matches!(
+            app.onboarding_welcome_kind(),
+            crate::alphacode_tui::tui::OnboardingWelcomeKind::Suggestions
+        ) {
+            if area.width >= 24 {
+                "F1 help · / commands"
+            } else {
+                "/ commands · F1"
+            }
+        } else if area.width >= 26 {
+            "Esc skip · /login later"
+        } else {
+            "Esc skip · /login"
+        };
+        let mut compact = vec![Line::from(title)];
+        compact.extend(body);
+        let footer_row = if area.height > 1 {
+            Some(area.bottom() - 1)
+        } else {
+            None
+        };
+        let mut content_area = area;
+        if footer_row.is_some() {
+            content_area.height = content_area.height.saturating_sub(1);
+        }
+        let compact = super::markdown::wrap_lines(
+            compact
+                .into_iter()
+                .filter(|line| line.width() > 0)
+                .collect(),
+            usize::from(area.width.max(1)),
+        );
+        frame.render_widget(Paragraph::new(compact), content_area);
+        if let Some(row) = footer_row {
+            let footer = super::truncate_line_with_ellipsis_to_width(
+                &Line::from(footer),
+                usize::from(area.width),
+            );
             frame.render_widget(
-                Paragraph::new(
-                    if matches!(
-                        app.onboarding_welcome_kind(),
-                        crate::alphacode_tui::tui::OnboardingWelcomeKind::Suggestions
-                    ) {
-                        "F1: help | / commands"
-                    } else {
-                        "Esc: skip | /login later"
-                    },
-                )
-                .style(Style::default().fg(dim_color())),
-                Rect::new(area.x, area.bottom() - 1, area.width, 1),
+                Paragraph::new(footer).style(Style::default().fg(dim_color())),
+                Rect::new(area.x, row, area.width, 1),
             );
         }
         return;
     }
-
     // Full ASCII-art wordmark when the viewport can host it, otherwise the
     // compact two-row section banner. The art is five or six rows tall, so it
     // is only used when there is vertical room to spare — a short terminal

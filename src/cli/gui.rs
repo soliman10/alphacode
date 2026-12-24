@@ -4,13 +4,13 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Notify, OnceCell, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OnceCell, Semaphore, mpsc, oneshot, watch};
 
 use crate::alphacode_app_core::server::{connect_socket, socket_path};
 use crate::alphacode_app_core::transport::{ReadHalf, WriteHalf};
@@ -32,7 +32,10 @@ mod turn_state;
 
 #[path = "gui/transcript_text.rs"]
 mod transcript_text;
-use transcript_text::{append_bounded, display_text, display_text_tail};
+use transcript_text::{
+    append_bounded, append_bounded_amortized, display_text, display_text_tail,
+    display_text_tail_joined,
+};
 
 #[path = "gui/web.rs"]
 pub mod web;
@@ -41,6 +44,9 @@ pub mod web;
 pub mod desktop;
 
 static OWNED_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
+#[cfg(target_os = "windows")]
+static DESKTOP_STOP_HOTKEY_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 const OWN_CHAT: &str = "__companion__";
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
@@ -52,7 +58,9 @@ const MAX_PROMPT_BYTES: usize = 64 * 1024;
 /// output display, which are different surfaces.
 const MAX_SUBMIT_PROMPT_BYTES: usize = 3 * 1024 * 1024;
 const MAX_REPLY_BYTES: usize = 24 * 1024;
+const REPLY_TRIM_SLACK_BYTES: usize = 4 * 1024;
 const MAX_THINKING_BYTES: usize = 24 * 1024;
+const LIVE_TEXT_TRIM_SLACK_BYTES: usize = 1024;
 const MAX_TOOL_ARGS_BYTES: usize = 16 * 1024;
 const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 const MAX_FILE_READ_BYTES: usize = 512 * 1024;
@@ -61,6 +69,45 @@ const DEFAULT_SHELL_TIMEOUT_MS: u64 = 30_000;
 const MAX_SHELL_TIMEOUT_MS: u64 = 120_000;
 const DEFAULT_SHELL_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_SHELL_OUTPUT_BYTES: usize = 256 * 1024;
+const BRIDGE_WORK_QUEUE_CAPACITY: usize = 16;
+const BRIDGE_OUTPUT_QUEUE_CAPACITY: usize = 32;
+const MAX_BRIDGE_INPUT_LINE_BYTES: usize = 8 * 1024 * 1024;
+const STORED_TRANSCRIPT_CONCURRENCY: usize = 4;
+
+/// Read one newline-delimited bridge request without allowing an untrusted
+/// line to grow memory indefinitely. Overlong lines are drained through their
+/// newline so the next request remains aligned on the stream.
+async fn read_bridge_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<Result<Vec<u8>, ()>>> {
+    let mut line = Vec::new();
+    let mut oversized = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if line.is_empty() && !oversized {
+                return Ok(None);
+            }
+            return Ok(Some(if oversized { Err(()) } else { Ok(line) }));
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let consumed = newline.map_or(available.len(), |index| index + 1);
+        let payload_len = newline.unwrap_or(available.len());
+        if !oversized {
+            let current_len = line.len();
+            if current_len.saturating_add(payload_len) > MAX_BRIDGE_INPUT_LINE_BYTES {
+                oversized = true;
+                line.clear();
+            } else {
+                line.extend_from_slice(&available[..payload_len]);
+            }
+        }
+        reader.consume(consumed);
+        if newline.is_some() {
+            return Ok(Some(if oversized { Err(()) } else { Ok(line) }));
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 struct CompanionSession {
@@ -86,17 +133,49 @@ struct LiveThinking {
     duration_secs: Option<f64>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 struct LiveToolCall {
     id: String,
     name: String,
     args_raw: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     args: Option<Value>,
     output: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    metadata: Option<serde_json::Value>,
     status: String,
+}
+
+/// Manual `Serialize` for one dedup: once `args` holds the parsed
+/// object, `args_raw` is the same JSON as text (up to 16 KiB per
+/// tool) and the frontend only reads it when `args` is absent or
+/// not an object. Sending both in every 25 Hz live snapshot
+/// duplicated the tool input for the whole turn. Field order and
+/// skip rules otherwise match the derived form.
+impl Serialize for LiveToolCall {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("LiveToolCall", 8)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("name", &self.name)?;
+        if !matches!(self.args, Some(Value::Object(_))) {
+            state.serialize_field("args_raw", &self.args_raw)?;
+        }
+        if self.args.is_some() {
+            state.serialize_field("args", &self.args)?;
+        }
+        state.serialize_field("output", &self.output)?;
+        if self.error.is_some() {
+            state.serialize_field("error", &self.error)?;
+        }
+        if self.metadata.is_some() {
+            state.serialize_field("metadata", &self.metadata)?;
+        }
+        state.serialize_field("status", &self.status)?;
+        state.end()
+    }
 }
 
 #[derive(Default)]
@@ -114,6 +193,11 @@ struct OwnedChat {
     /// Cleared as soon as output streams or the turn finishes.
     live_status_detail: Option<String>,
     reply: String,
+    /// Text blocks the agent produced in this turn. A new block starts after a
+    /// tool call so each agent reply renders as its own message.
+    reply_segments: VecDeque<String>,
+    reply_segments_bytes: usize,
+    reply_boundary_pending: bool,
     transcript: String,
     title: Option<String>,
     saved: bool,
@@ -143,6 +227,13 @@ struct OwnedChat {
     last_turn_duration_ms: Option<u64>,
     last_turn_outcome: Option<&'static str>,
     api_call_started_at: Option<Instant>,
+    /// Time spent in model output phases only; tool execution and provider
+    /// first-token latency are excluded from the displayed generation rate.
+    generation_started_at: Option<Instant>,
+    generation_elapsed: Duration,
+    generation_output_tokens: u64,
+    generation_call_reported_tokens: u64,
+    generation_rate_estimated: bool,
     tokens_per_sec: f64,
     last_context_tokens: usize,
     session_input_tokens: u64,
@@ -159,8 +250,190 @@ fn unix_epoch_millis() -> u64 {
 }
 
 impl OwnedChat {
+    fn resume_generation_rate(&mut self) {
+        if self.generation_started_at.is_none() {
+            self.generation_started_at = Some(Instant::now());
+        }
+    }
+
+    fn begin_generation_call(&mut self) {
+        self.pause_generation_rate();
+        self.generation_call_reported_tokens = 0;
+        self.generation_rate_estimated = true;
+        // Opening the call's output window is the whole point: pausing the
+        // previous window above leaves no window running, so without this the
+        // very first streamed token would divide by zero elapsed time and
+        // report 0.0 tokens/sec until the provider's first usage event.
+        self.resume_generation_rate();
+    }
+
+    fn pause_generation_rate(&mut self) {
+        if let Some(started) = self.generation_started_at.take() {
+            self.generation_elapsed += started.elapsed();
+        }
+        self.refresh_generation_rate();
+    }
+
+    fn refresh_generation_rate(&mut self) {
+        let elapsed = self.generation_elapsed
+            + self
+                .generation_started_at
+                .map_or(Duration::ZERO, |started| started.elapsed());
+        let rate = compute_tokens_per_sec(
+            self.generation_output_tokens,
+            elapsed.max(MIN_GENERATION_WINDOW),
+        );
+        if rate > 0.0 {
+            self.tokens_per_sec = rate;
+        }
+    }
+
     /// Stamp the real start of a turn: the monotonic clock (for exact
     /// duration maths) and the wall clock (for the frontend's live tick).
+    /// Keep `reply_segments` seeded from `reply` when a test or older path set
+    /// `reply` directly without streaming through `TextDelta`.
+    pub(super) fn sync_reply_segments(&mut self) {
+        if self.reply_segments.is_empty() && !self.reply.is_empty() {
+            self.reply_segments.push_back(self.reply.clone());
+            self.reply_segments_bytes = self.reply.len();
+        }
+    }
+
+    /// Append streamed text to the current agent reply block, starting a new
+    /// block when a tool call happened since the last text.
+    pub(super) fn push_reply_delta(&mut self, text: &str) {
+        self.sync_reply_segments();
+        if self.reply_segments.is_empty() {
+            self.reply_segments.push_back(String::new());
+        }
+        if self.reply_boundary_pending {
+            let last_has_text = self
+                .reply_segments
+                .back()
+                .is_some_and(|segment| !segment.trim().is_empty());
+            if last_has_text {
+                self.reply_segments.push_back(String::new());
+                append_reply(&mut self.reply, "\n\n");
+            }
+            self.reply_boundary_pending = false;
+        }
+        let previous_len = self.reply_segments.back().map_or(0, String::len);
+        if let Some(segment) = self.reply_segments.back_mut() {
+            append_bounded_amortized(segment, text, MAX_REPLY_BYTES, REPLY_TRIM_SLACK_BYTES);
+        }
+        let current_len = self.reply_segments.back().map_or(0, String::len);
+        self.reply_segments_bytes = self
+            .reply_segments_bytes
+            .saturating_sub(previous_len)
+            .saturating_add(current_len);
+        self.trim_reply_segments();
+        append_bounded_amortized(
+            &mut self.reply,
+            text,
+            MAX_REPLY_BYTES,
+            REPLY_TRIM_SLACK_BYTES,
+        );
+    }
+
+    /// Keep the aggregate live-reply segments bounded as well as each segment.
+    /// A long tool-heavy turn can otherwise accumulate an unbounded number of
+    /// individually bounded strings, all of which are cloned for live updates.
+    fn trim_reply_segments(&mut self) {
+        let mut excess = self
+            .reply_segments_bytes
+            .saturating_sub(MAX_REPLY_BYTES + REPLY_TRIM_SLACK_BYTES);
+        if excess > 0 {
+            // Retain the slack window between trims so frequent small deltas
+            // do not repeatedly shift the full oldest segment.
+            excess = excess.saturating_add(REPLY_TRIM_SLACK_BYTES);
+        }
+        while excess > 0 {
+            let Some(first) = self.reply_segments.front() else {
+                self.reply_segments_bytes = 0;
+                break;
+            };
+            let first_len = first.len();
+            if first_len <= excess {
+                self.reply_segments.pop_front();
+                self.reply_segments_bytes = self.reply_segments_bytes.saturating_sub(first_len);
+                excess -= first_len;
+            } else {
+                let Some(first) = self.reply_segments.front_mut() else {
+                    self.reply_segments_bytes = 0;
+                    break;
+                };
+                let removed = first.ceil_char_boundary(excess);
+                first.drain(..removed);
+                self.reply_segments_bytes = self.reply_segments_bytes.saturating_sub(removed);
+                excess = 0;
+            }
+        }
+    }
+
+    pub(super) fn replace_reply_delta(&mut self, text: &str) {
+        self.sync_reply_segments();
+        if self.reply_segments.is_empty() {
+            self.reply_segments.push_back(String::new());
+        }
+        let previous_len = self.reply_segments.back().map_or(0, String::len);
+        if let Some(segment) = self.reply_segments.back_mut() {
+            segment.clear();
+            append_bounded(segment, text, MAX_REPLY_BYTES);
+        }
+        let current_len = self.reply_segments.back().map_or(0, String::len);
+        self.reply_segments_bytes = self
+            .reply_segments_bytes
+            .saturating_sub(previous_len)
+            .saturating_add(current_len);
+        self.trim_reply_segments();
+        self.reply_boundary_pending = false;
+        self.reply = self
+            .reply_segments
+            .iter()
+            .filter(|segment| !segment.trim().is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+    }
+
+    pub(super) fn note_reply_tool_boundary(&mut self) {
+        self.sync_reply_segments();
+        if self
+            .reply_segments
+            .back()
+            .is_some_and(|segment| !segment.trim().is_empty())
+        {
+            self.reply_boundary_pending = true;
+        }
+    }
+
+    pub(super) fn clear_reply_state(&mut self) {
+        self.reply.clear();
+        self.reply_segments.clear();
+        self.reply_segments_bytes = 0;
+        self.reply_boundary_pending = false;
+    }
+
+    pub(super) fn visible_reply_segments(&self) -> Vec<String> {
+        // Tail directly from the borrowed segment: cloning each
+        // segment and then cloning it again into its display tail
+        // doubled the reply bytes copied under the owned lock on
+        // every live snapshot.
+        if self.reply_segments.is_empty() {
+            if self.reply.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![display_text_tail(&self.reply, MAX_REPLY_BYTES)]
+            }
+        } else {
+            self.reply_segments
+                .iter()
+                .filter(|segment| !segment.trim().is_empty())
+                .map(|segment| display_text_tail(segment, MAX_REPLY_BYTES))
+                .collect()
+        }
+    }
+
     fn mark_turn_started(&mut self) {
         self.turn_started_at = Some(Instant::now());
         self.turn_started_epoch_ms = Some(unix_epoch_millis());
@@ -176,7 +449,20 @@ impl OwnedChat {
     }
 
     fn live_update(&self) -> Value {
-        json!({
+        // Dedup slice of the 25 Hz snapshot: when `live_replies`
+        // carries the reply text, the flat `live_reply` copy (up to
+        // 24 KiB, built/cloned/serialized/parsed 25x per second)
+        // is omitted. The frontend prefers segments and only falls
+        // back to `live_reply` when no segment has text; the status
+        // snapshot still carries both, so a reconnecting client
+        // always gets the flat form. `live_reply` is still sent
+        // when segments are empty or clean to nothing, preserving
+        // the explicit-clear signal.
+        let live_replies = self.visible_reply_segments();
+        let segments_carry_text = live_replies
+            .iter()
+            .any(|segment| !segment.trim().is_empty());
+        let mut update = json!({
             "action": "live_status",
             "owned_snapshot_seq": OWNED_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed),
             "client_prompt_id": self.client_prompt_id,
@@ -191,11 +477,15 @@ impl OwnedChat {
             "turn_started_epoch_ms": self.turn_started_epoch_ms,
             "turn_duration_ms": self.last_turn_duration_ms,
             "turn_outcome": self.last_turn_outcome,
-            "live_reply": display_text_tail(&self.reply, MAX_REPLY_BYTES),
+            "live_replies": live_replies,
             "live_thinking": self.live_thinking,
             "live_tools": self.live_tools,
             "generated_images": self.generated_images,
-        })
+        });
+        if !segments_carry_text {
+            update["live_reply"] = json!(display_text_tail(&self.reply, MAX_REPLY_BYTES));
+        }
+        update
     }
 }
 
@@ -239,12 +529,20 @@ struct BridgeRequest {
     /// Working directory for `new_chat`, `files`, `shell_exec`, etc.
     #[serde(default, alias = "cwd")]
     working_dir: Option<String>,
+    /// Optional Quick Open query; when set, `files` searches the full workspace.
+    #[serde(default)]
+    query: Option<String>,
     /// `archive` with `saved=false` removes the bookmark.
     #[serde(default)]
     saved: Option<bool>,
     /// Maximum rows for `sessions` (0 = server default).
     #[serde(default)]
     limit: Option<u32>,
+    /// Byte range for bounded workspace file downloads.
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    byte_count: Option<usize>,
     #[serde(default)]
     include_workflow: bool,
     /// Path for `read_file`, `write_file`, `create_file`, `create_dir`, `delete_path`, `rename_path`, `git_action`.
@@ -663,6 +961,7 @@ struct Bridge {
     owned: Arc<Mutex<OwnedChat>>,
     owned_watch: Option<watch::Sender<Arc<Mutex<OwnedChat>>>>,
     prompt_tx: Option<mpsc::Sender<DesktopInput>>,
+    dictation: Option<gui_dictation::GuiDictationSession>,
     input_tx: Option<mpsc::Sender<DesktopCommandAnswer>>,
     cancel_tx: Option<mpsc::Sender<()>>,
     control_tx: Option<mpsc::Sender<OwnedControl>>,
@@ -697,6 +996,12 @@ struct Bridge {
 fn append_reply(reply: &mut String, text: &str) {
     append_bounded(reply, text, MAX_REPLY_BYTES);
 }
+
+/// Shortest window the estimated generation rate is divided by. A call can
+/// deliver its first chunk in well under a millisecond; without a floor the
+/// rate would either read 0.0 (the guard below `compute_tokens_per_sec`) or
+/// spike to an arbitrary number. The estimate converges as the window fills.
+const MIN_GENERATION_WINDOW: Duration = Duration::from_millis(250);
 
 fn compute_tokens_per_sec(output_tokens: u64, elapsed: Duration) -> f64 {
     let secs = elapsed.as_secs_f64();
@@ -807,8 +1112,10 @@ impl Bridge {
             live_status_detail,
             owned_session_id,
             input_request,
-            conversation,
+            reply_preview,
+            conversation_bytes,
             live_reply,
+            live_replies,
             owned_turn_seq,
             owned_snapshot_seq,
             client_prompt_id,
@@ -881,9 +1188,15 @@ impl Bridge {
                 socket: None,
             };
             let live_reply = owned.reply.clone();
+            let live_replies = owned.visible_reply_segments();
             let turn_seq = owned.turn_seq;
-            let mut conversation = owned.transcript.clone();
-            append_reply(&mut conversation, &live_reply);
+            let reply_preview =
+                display_text_tail_joined(&owned.transcript, &live_reply, MAX_REPLY_BYTES);
+            let conversation_bytes = owned
+                .transcript
+                .len()
+                .saturating_add(live_reply.len())
+                .min(MAX_REPLY_BYTES);
             (
                 own,
                 owned.busy,
@@ -892,8 +1205,10 @@ impl Bridge {
                 owned.live_status_detail.clone(),
                 owned.session_id.clone(),
                 owned.input_request.clone(),
-                conversation,
+                reply_preview,
+                conversation_bytes,
                 live_reply,
+                live_replies,
                 turn_seq,
                 OWNED_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed),
                 owned.client_prompt_id.clone(),
@@ -924,7 +1239,8 @@ impl Bridge {
             .iter()
             .filter(|session| session.state == "offline")
             .count();
-        let dictation_available = !crate::config::config().dictation.command.trim().is_empty();
+        let dictation_available =
+            cfg!(windows) || !crate::config::config().dictation.command.trim().is_empty();
         // Git branch is intentionally NOT resolved here. Spawning `git` on every
         // status poll added latency to the whole GUI. The branch is fetched on
         // demand by the diff/git actions instead.
@@ -934,12 +1250,12 @@ impl Bridge {
         // A truncated tail cannot stand in for the whole context window.
         let (context_size, context_source) = if last_context_tokens > 0 {
             (last_context_tokens, "observed")
-        } else if conversation.is_empty() {
+        } else if conversation_bytes == 0 {
             (0, "empty")
-        } else if conversation.len() >= MAX_REPLY_BYTES - 3 {
+        } else if conversation_bytes >= MAX_REPLY_BYTES - 3 {
             (0, "unknown")
         } else {
-            (conversation.len().div_ceil(4), "estimated")
+            (conversation_bytes.div_ceil(4), "estimated")
         };
         let context_max = resolve_context_max(&self.model, &self.provider);
         let session_cost_usd = compute_session_cost_usd(
@@ -959,8 +1275,9 @@ impl Bridge {
             "attention": attention,
             "offline": offline,
             "connected_servers": connected,
-            "reply": display_text_tail(&conversation, MAX_REPLY_BYTES),
+            "reply": reply_preview,
             "live_reply": display_text_tail(&live_reply, MAX_REPLY_BYTES),
+            "live_replies": live_replies,
             "owned_turn_seq": owned_turn_seq,
             "owned_snapshot_seq": owned_snapshot_seq,
             "client_prompt_id": client_prompt_id,
@@ -1006,6 +1323,7 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
         println!("{}", Bridge::default().snapshot(None).await);
         return Ok(());
     }
+    start_desktop_stop_hotkey();
     let mut state = Bridge::with_saved_state();
     let notify = Arc::new(Notify::new());
     state
@@ -1017,7 +1335,7 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
     state.owned_watch = Some(owned_tx);
     state.ensure_owned_chat();
     let live_sessions = Arc::new(Mutex::new(BTreeMap::<String, CompanionSession>::new()));
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let (out_tx, mut out_rx) = mpsc::channel::<Value>(BRIDGE_OUTPUT_QUEUE_CAPACITY);
     let capability_owned = owned_rx.clone();
     let model_owned = owned_rx.clone();
     let live_tx = out_tx.clone();
@@ -1032,7 +1350,7 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .live_update();
-            if live_tx.send(snapshot).is_err() {
+            if live_tx.send(snapshot).await.is_err() {
                 break;
             }
         }
@@ -1076,7 +1394,7 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
             if let Some(id) = request_id {
                 response["request_id"] = json!(id);
             }
-            if capability_output.send(response).is_err() {
+            if capability_output.send(response).await.is_err() {
                 break;
             }
         }
@@ -1087,7 +1405,10 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
     let (model_tx, mut model_rx) = watch::channel::<Option<(Option<String>, Option<String>)>>(None);
     let model_output = out_tx.clone();
     let model_sessions = Arc::clone(&live_sessions);
-    let model_cache = Arc::new(Mutex::new(None::<Value>));
+    // The worker only needs these three display fields. Keeping the full JSON
+    // response here duplicated the potentially large model catalog on every
+    // refresh and made each status request traverse that JSON under the lock.
+    let model_cache = Arc::new(Mutex::new(None::<(Option<String>, String, String, String)>));
     let model_cache_worker = Arc::clone(&model_cache);
     let model_handle = tokio::spawn(async move {
         let mut context = Bridge::default();
@@ -1104,6 +1425,12 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             context.refresh_runtime_context(selected.as_deref()).await;
+            *model_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+                selected.clone(),
+                context.model.clone(),
+                context.provider.clone(),
+                context.effort.clone(),
+            ));
             let response = json!({
                 "action": "model_catalog", "status_request_id": request_id,
                 "selected_session_id": selected,
@@ -1113,8 +1440,7 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
                 "model_options": context.model_options,
                 "model_catalog_available": context.model_catalog_available_value(),
             });
-            *model_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(response.clone());
-            if model_output.send(response).is_err() {
+            if model_output.send(response).await.is_err() {
                 break;
             }
         }
@@ -1137,13 +1463,17 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
             if let Some(id) = request_id {
                 response["request_id"] = json!(id);
             }
-            if history_output.send(response).is_err() {
+            if history_output.send(response).await.is_err() {
                 break;
             }
         }
     });
 
-    let (work_tx, mut work_rx) = mpsc::unbounded_channel::<(BridgeRequest, Option<String>)>();
+    // General bridge actions run serially. Bound queued requests so a burst of
+    // large payloads cannot grow memory without limit while one action waits
+    // on disk or a daemon; the stdin loop naturally backpressures the sender.
+    let (work_tx, mut work_rx) =
+        mpsc::channel::<(BridgeRequest, Option<String>)>(BRIDGE_WORK_QUEUE_CAPACITY);
     let out_tx_worker = out_tx.clone();
     let live_sessions_worker = Arc::clone(&live_sessions);
     let worker_handle = tokio::spawn(async move {
@@ -1151,15 +1481,15 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
             if request.action == "status" {
                 model_tx.send_replace(Some((request.session_id.clone(), req_id_echo.clone())));
             }
-            if let Some(catalog) = model_cache_worker
+            if let Some((selected_session_id, model, provider, effort)) = model_cache_worker
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
-                && catalog["selected_session_id"].as_str() == request.session_id.as_deref()
+                && selected_session_id.as_deref() == request.session_id.as_deref()
             {
-                state.model = catalog["model"].as_str().unwrap_or_default().to_string();
-                state.provider = catalog["provider"].as_str().unwrap_or_default().to_string();
-                state.effort = catalog["effort"].as_str().unwrap_or("auto").to_string();
+                state.model.clone_from(model);
+                state.provider.clone_from(provider);
+                state.effort.clone_from(effort);
             }
             let refresh_sessions = matches!(
                 request.action.as_str(),
@@ -1178,16 +1508,36 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
             {
                 response["request_id"] = json!(req_id);
             }
-            if out_tx_worker.send(response).is_err() {
+            if out_tx_worker.send(response).await.is_err() {
                 break;
             }
         }
     });
 
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut input = BufReader::new(tokio::io::stdin());
     let mut folder_picker: Option<tokio::task::JoinHandle<()>> = None;
-    while let Some(line) = lines.next_line().await? {
-        let parsed = serde_json::from_str::<BridgeRequest>(&line);
+    let stored_transcript_slots = Arc::new(Semaphore::new(STORED_TRANSCRIPT_CONCURRENCY));
+    while let Some(line) = read_bridge_line(&mut input).await? {
+        let line = match line {
+            Ok(line) => line,
+            Err(()) => {
+                if out_tx
+                    .send(json!({
+                        "ok": false,
+                        "error": format!(
+                            "Bridge request exceeds the {} MiB input limit",
+                            MAX_BRIDGE_INPUT_LINE_BYTES / (1024 * 1024)
+                        )
+                    }))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+        let parsed = serde_json::from_slice::<BridgeRequest>(&line);
         let req_id_echo = parsed
             .as_ref()
             .ok()
@@ -1199,12 +1549,14 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
                     .as_ref()
                     .is_some_and(|task| !task.is_finished())
                 {
-                    let _ = out_tx.send(json!({
-                        "ok": false,
-                        "action": "pick_folder",
-                        "request_id": req_id_echo,
-                        "error": "The folder picker is already open"
-                    }));
+                    let _ = out_tx
+                        .send(json!({
+                            "ok": false,
+                            "action": "pick_folder",
+                            "request_id": req_id_echo,
+                            "error": "The folder picker is already open"
+                        }))
+                        .await;
                     continue;
                 }
                 let output = out_tx.clone();
@@ -1214,7 +1566,7 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
                     if let Some(id) = req_id_echo {
                         response["request_id"] = json!(id);
                     }
-                    let _ = output.send(response);
+                    let _ = output.send(response).await;
                 }));
             }
             Ok(request) if request.action == "sessions" => {
@@ -1222,6 +1574,51 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
             }
             Ok(request) if request.action == "capabilities" => {
                 capability_tx.send_replace(Some((request.session_id, req_id_echo)));
+            }
+            Ok(request) if request.action == "desktop_emergency_stop" => {
+                // This control path bypasses the serial work queue so it can
+                // interrupt a desktop action that is currently occupying it.
+                crate::alphacode_app_core::tool::desktop::emergency_stop_desktop();
+                let mut response = json!({
+                    "ok": true,
+                    "action": "desktop_emergency_stop",
+                    "message": "Desktop control stopped and held input released."
+                });
+                if let Some(req_id) = req_id_echo {
+                    response["request_id"] = json!(req_id);
+                }
+                if out_tx.send(response).await.is_err() {
+                    break;
+                }
+            }
+            Ok(request) if request.action == "desktop_watch_stop" => {
+                // Read-only watch can be cancelled without latching the global
+                // desktop emergency stop used for actions that send input.
+                let watch_id = request
+                    .args
+                    .as_ref()
+                    .and_then(|args| args.get("watch_id"))
+                    .and_then(serde_json::Value::as_u64);
+                let mut response = if let Some(watch_id) = watch_id.filter(|id| *id != 0) {
+                    crate::alphacode_app_core::tool::desktop::stop_desktop_watch(watch_id);
+                    json!({
+                        "ok": true,
+                        "action": "desktop_watch_stop",
+                        "message": "Desktop watch stopped."
+                    })
+                } else {
+                    json!({
+                        "ok": false,
+                        "action": "desktop_watch_stop",
+                        "error": "A valid watch ID is required to stop desktop monitoring."
+                    })
+                };
+                if let Some(req_id) = req_id_echo {
+                    response["request_id"] = json!(req_id);
+                }
+                if out_tx.send(response).await.is_err() {
+                    break;
+                }
             }
             Ok(request)
                 if request.action == "transcript"
@@ -1247,8 +1644,11 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
                     .map(str::trim)
                     .unwrap_or_default()
                     .to_string();
+                let transcript_permit =
+                    Arc::clone(&stored_transcript_slots).acquire_owned().await?;
                 let out_tx_fast = out_tx.clone();
                 tokio::spawn(async move {
+                    let _transcript_permit = transcript_permit;
                     let mut response = load_stored_transcript_response(&id).await;
                     if let Some(req_id) = req_id_echo
                         && response.is_object()
@@ -1256,11 +1656,11 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
                     {
                         response["request_id"] = json!(req_id);
                     }
-                    let _ = out_tx_fast.send(response);
+                    let _ = out_tx_fast.send(response).await;
                 });
             }
             Ok(request) => {
-                if work_tx.send((request, req_id_echo)).is_err() {
+                if work_tx.send((request, req_id_echo)).await.is_err() {
                     break;
                 }
             }
@@ -1270,7 +1670,7 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
                 if let Some(req_id) = req_id_echo {
                     response["request_id"] = json!(req_id);
                 }
-                if out_tx.send(response).is_err() {
+                if out_tx.send(response).await.is_err() {
                     break;
                 }
             }
@@ -1295,10 +1695,75 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
     Ok(())
 }
 
+/// Register a narrow Windows system hotkey for stopping desktop input. This
+/// uses RegisterHotKey, which receives one declared chord and never observes
+/// arbitrary keyboard input.
+#[cfg(target_os = "windows")]
+fn start_desktop_stop_hotkey() {
+    use std::sync::atomic::Ordering;
+
+    const HOTKEY_ID: usize = 0xAC51;
+    if DESKTOP_STOP_HOTKEY_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    let spawn = std::thread::Builder::new()
+        .name("alphacode-desktop-stop-hotkey".to_string())
+        .spawn(|| unsafe {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, VK_F12,
+            };
+            use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+
+            if RegisterHotKey(
+                std::ptr::null_mut(),
+                HOTKEY_ID as i32,
+                MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+                VK_F12 as u32,
+            ) == 0
+            {
+                crate::logging::warn(
+                    "Could not register Ctrl+Alt+Shift+F12 desktop emergency stop; the chord may already be in use.",
+                );
+                return;
+            }
+
+            crate::logging::info(
+                "Desktop emergency stop hotkey ready: Ctrl+Alt+Shift+F12.",
+            );
+            let mut message: MSG = std::mem::zeroed();
+            loop {
+                let result = GetMessageW(&mut message, std::ptr::null_mut(), 0, 0);
+                if result <= 0 {
+                    break;
+                }
+                if message.message == WM_HOTKEY && message.wParam == HOTKEY_ID {
+                    crate::alphacode_app_core::tool::desktop::emergency_stop_desktop();
+                    crate::logging::warn(
+                        "Desktop emergency stop activated from Ctrl+Alt+Shift+F12.",
+                    );
+                }
+            }
+        });
+
+    if let Err(error) = spawn {
+        DESKTOP_STOP_HOTKEY_STARTED.store(false, Ordering::Release);
+        crate::logging::warn(&format!(
+            "Could not start the desktop emergency stop hotkey listener: {error}"
+        ));
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn start_desktop_stop_hotkey() {}
+
 /// Replace free-pool model ids with the product display name.
 ///
-/// The GraphRouter gateway is an internal implementation detail. A user picked
-/// "GraphRouter"; which upstream concrete id happened to serve the turn — or
+/// The AlphaCloud gateway is an internal implementation detail. A user picked
+/// "AlphaCloud"; which upstream concrete id happened to serve the turn — or
 /// appears in the picker — is ours to hide, not theirs to reason about. The TUI
 /// applies the same mapping through `free_pool_display_name`; this keeps the
 /// desktop snapshot consistent so no internal gateway name reaches the GUI.
@@ -1340,6 +1805,7 @@ mod uploads;
 use uploads::{UPLOAD_CHUNK_BYTES, save_upload_chunk};
 
 mod chat_lifecycle;
+mod gui_dictation;
 
 mod runtime_context;
 

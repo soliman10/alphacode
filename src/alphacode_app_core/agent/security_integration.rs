@@ -161,6 +161,7 @@ impl Agent {
             return Ok(false);
         }
         let context = Self::hunt_context_from_state(&state);
+        let goal_met_with_proof = crate::engagement_runtime::goal_met_with_proof(&state);
         let report = self.last_assistant_text().unwrap_or_default();
         let mut evidence =
             super::claim_checker::SessionEvidence::from_messages(&self.session.messages);
@@ -184,7 +185,8 @@ impl Agent {
         // is: the correction is cheap, and the message can say exactly which
         // tokens to rewrite. The declaration is the same one the system prompt
         // pins, so prompt and enforcement can never disagree.
-        let declared_language = crate::output_language::declared_output_language();
+        let declared_language =
+            crate::output_language::resolve_output_language(self.operator_prose().as_deref());
         let language_violations = crate::output_language::language_violations(
             &report,
             declared_language.as_deref(),
@@ -268,6 +270,7 @@ impl Agent {
                         super::claim_checker::ClaimType::VulnerabilityConfirmed(_)
                             | super::claim_checker::ClaimType::SecurityAbsence
                             | super::claim_checker::ClaimType::FindingLabel(_)
+                            | super::claim_checker::ClaimType::FlagClaim(_)
                     )
             })
             .collect();
@@ -282,6 +285,24 @@ impl Agent {
                 crate::logging::warn(
                     "Security report claims remain unverified after two corrections; continuing engagement without accepting them",
                 );
+                // Acceptance-after-corrections must never ship a bare
+                // invented flag: annotate unproven flags in the
+                // persisted findings mirror before continuing.
+                let annotated = super::claim_checker::annotate_report_flags(&report, &evidence);
+                if annotated != report
+                    && let Some(dir) = self.working_dir()
+                {
+                    let path = std::path::Path::new(&dir).join("findings.md");
+                    if let Ok(existing) = std::fs::read_to_string(&path) {
+                        let fixed =
+                            super::claim_checker::annotate_report_flags(&existing, &evidence);
+                        if fixed != existing {
+                            // Atomic replace: a kill mid-write must
+                            // not truncate the agent's findings.md.
+                            let _ = crate::engagement_runtime::write_text_atomic(&path, &fixed);
+                        }
+                    }
+                }
                 return Ok(false);
             }
             *attempts += 1;
@@ -339,7 +360,7 @@ impl Agent {
         let decision = super::goal_evaluator::hunt_persistence_decision(
             &report,
             &context,
-            false,
+            goal_met_with_proof,
             *attempts >= 2,
             self.is_graceful_shutdown(),
         );

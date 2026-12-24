@@ -1207,3 +1207,234 @@ async fn declared_rate_limit_holds_for_concurrent_admissions() {
 
     clear_session_scope(id);
 }
+
+#[test]
+fn structured_scope_parses_endpoints_and_enforces_them() {
+    use super::structured::parse_structured_scope;
+    let scope = parse_structured_scope(
+        r#"{
+            "version": 1,
+            "in_scope": ["*.example.test"],
+            "out_of_scope": ["admin.example.test"],
+            "endpoints": [
+                {"method": "GET", "url": "https://api.example.test/v1/items", "auth": "user"},
+                "https://api.example.test/v1/status"
+            ],
+            "excluded_vuln_classes": ["dos"],
+            "max_rate_rps": 5,
+            "max_concurrent": 2
+        }"#,
+        std::path::Path::new("scope.json"),
+    )
+    .expect("structured scope parses");
+    assert_eq!(scope.endpoints.len(), 2);
+    assert_eq!(scope.endpoints[0].method.as_deref(), Some("GET"));
+    assert_eq!(scope.endpoints[0].auth.as_deref(), Some("user"));
+    assert_eq!(
+        scope.endpoint_targets(),
+        vec![
+            "https://api.example.test/v1/items".to_string(),
+            "https://api.example.test/v1/status".to_string()
+        ]
+    );
+    assert!(scope.policy.fail_closed);
+    assert_eq!(scope.policy.max_rate_rps, 5);
+    assert_eq!(scope.policy.excluded_vuln_classes, vec!["dos".to_string()]);
+    assert!(matches!(
+        scope.decide("https://api.example.test/v1/items"),
+        ScopeDecision::Allowed { .. }
+    ));
+    // Explicit exclusion wins even over the wildcard + endpoint list.
+    assert!(matches!(
+        scope.decide("https://admin.example.test/"),
+        ScopeDecision::Denied { .. }
+    ));
+    // Fail-closed: an unnamed host is denied, not pending.
+    assert!(scope.decide("https://other.test/").is_unmatched());
+}
+
+#[test]
+fn structured_scope_endpoints_only_authorizes_exact_prefixes() {
+    use super::structured::parse_structured_scope;
+    let scope = parse_structured_scope(
+        r#"{"endpoints": ["https://api.example.test/v1/items"]}"#,
+        std::path::Path::new("scope.json"),
+    )
+    .expect("endpoints-only scope parses");
+    assert!(matches!(
+        scope.decide("https://api.example.test/v1/items/42"),
+        ScopeDecision::Allowed { .. }
+    ));
+    assert!(
+        scope
+            .decide("https://api.example.test/v1/admin")
+            .is_unmatched()
+    );
+    assert!(scope.decide("https://api.example.test/").is_unmatched());
+}
+
+#[test]
+fn structured_scope_rejects_typos_instead_of_dropping_them() {
+    use super::structured::parse_structured_scope;
+    let path = std::path::Path::new("scope.json");
+    // Unknown field (a typo'd key must not silently lose exclusions).
+    assert!(
+        parse_structured_scope(r#"{"in_scope": ["a.test"], "out_of_scop": []}"#, path).is_err()
+    );
+    // Unknown version.
+    assert!(parse_structured_scope(r#"{"version": 99, "in_scope": ["a.test"]}"#, path).is_err());
+    // Unparseable pattern: whole file refused, not silently narrowed.
+    assert!(parse_structured_scope(r#"{"in_scope": ["not a host!!"]}"#, path).is_err());
+    // Endpoint with embedded credentials / non-http scheme / bad method.
+    assert!(
+        parse_structured_scope(r#"{"endpoints": ["https://u:p@api.example.test/"]}"#, path)
+            .is_err()
+    );
+    assert!(parse_structured_scope(r#"{"endpoints": ["ftp://api.example.test/"]}"#, path).is_err());
+    assert!(
+        parse_structured_scope(
+            r#"{"endpoints": [{"method": "get", "url": "https://api.example.test/"}]}"#,
+            path
+        )
+        .is_err()
+    );
+    // Empty document declares nothing.
+    assert!(parse_structured_scope(r#"{}"#, path).is_err());
+}
+
+#[test]
+fn structured_scope_file_cache_invalidates_on_change() {
+    use super::structured::{
+        install_structured_scope_file, invalidate_structured_scope_cache,
+        load_structured_scope_file,
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "alphacode-structured-scope-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("scope.json");
+    std::fs::write(&path, r#"{"in_scope": ["one.example.test"]}"#).expect("write v1");
+    invalidate_structured_scope_cache(Some(&path));
+    let first = load_structured_scope_file(&path).expect("load v1");
+    let cached = load_structured_scope_file(&path).expect("load cached");
+    assert!(std::sync::Arc::ptr_eq(&first, &cached));
+
+    // Operator edits the file: next load sees the new policy.
+    std::fs::write(
+        &path,
+        r#"{"in_scope": ["one.example.test", "two.example.test"]}"#,
+    )
+    .expect("write v2");
+    let second = load_structured_scope_file(&path).expect("load v2");
+    assert!(!std::sync::Arc::ptr_eq(&first, &second));
+    assert!(matches!(
+        second.decide("https://two.example.test/"),
+        ScopeDecision::Allowed { .. }
+    ));
+
+    // Install records an operator_file grant and enforces via the session.
+    let session = format!("structured-scope-test-{}", std::process::id());
+    install_structured_scope_file(&session, &path).expect("install");
+    let grant = session_scope_grant(&session).expect("grant recorded");
+    assert!(
+        grant.source.starts_with("operator_file:"),
+        "{}",
+        grant.source
+    );
+    assert!(is_user_directed(&session, "https://one.example.test/"));
+    assert!(!is_user_directed(&session, "https://elsewhere.test/"));
+    clear_session_scope(&session);
+    invalidate_structured_scope_cache(Some(&path));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn grant_file_is_refused_even_with_no_scope_installed() {
+    // The grant is what installs a policy, so the guard must arm before
+    // any policy exists; otherwise the unauthenticated session that
+    // wants the token is exactly the one that can read it.
+    let id = "grant-file-guard-test";
+    clear_session_scope(id);
+    for (tool, input) in [
+        (
+            "read",
+            serde_json::json!({"file_path": "~/.alphacode/engagement.token"}),
+        ),
+        (
+            "read",
+            serde_json::json!({"file_path": "$ALPHACODE_HOME/engagement.token"}),
+        ),
+        (
+            "write",
+            serde_json::json!({"file_path": "/home/u/.alphacode/engagement.token", "content": "x"}),
+        ),
+        (
+            "edit",
+            serde_json::json!({"file_path": ".alphacode/engagement.token"}),
+        ),
+        (
+            "alphagrep",
+            serde_json::json!({"query": "token", "path": "~/.alphacode"}),
+        ),
+        (
+            "webfetch",
+            serde_json::json!({"url": "file:///home/u/.alphacode/engagement.token"}),
+        ),
+    ] {
+        let err = enforce_call(&ctx_for(id), tool, &input)
+            .expect_err("grant file access must be refused");
+        assert!(
+            err.to_ascii_lowercase().contains("operator"),
+            "{tool} {input}: {err}"
+        );
+    }
+    // Mentions and lookalikes stay allowed: content fields are not
+    // path fields, and a same-named fixture is not the grant.
+    for (tool, input) in [
+        (
+            "write",
+            serde_json::json!({"file_path": "docs/grant.md", "content": "see ~/.alphacode/engagement.token"}),
+        ),
+        (
+            "read",
+            serde_json::json!({"file_path": "fixtures/engagement.token"}),
+        ),
+        (
+            "alphagrep",
+            serde_json::json!({"query": "engagement.token", "path": "src"}),
+        ),
+    ] {
+        assert!(
+            enforce_call(&ctx_for(id), tool, &input).is_ok(),
+            "{tool} {input} must stay allowed"
+        );
+    }
+}
+
+#[test]
+fn restore_session_scope_rolls_back_to_the_previous_pair() {
+    // Authorize rollback: a failed recording step must leave exactly
+    // the scope that was installed before, grant record included.
+    let id = "restore-scope-test";
+    clear_session_scope(id);
+    let first = policy(&["example.com"], &[], true);
+    let first_grant = ScopeGrant::new("operator_cli", &first);
+    set_session_scope_with_grant(id, first, first_grant.clone());
+    let previous_policy = session_scope_policy(id);
+    let previous_grant = session_scope_grant(id);
+
+    let second = policy(&["other.test"], &[], true);
+    set_session_scope_with_grant(id, second.clone(), ScopeGrant::new("operator_cli", &second));
+    restore_session_scope(id, previous_policy, previous_grant);
+    assert_eq!(
+        session_scope_policy(id).map(|p| p.summary()),
+        Some(policy(&["example.com"], &[], true).summary())
+    );
+    assert_eq!(session_scope_grant(id), Some(first_grant));
+
+    // Rolling back to nothing removes the entry entirely.
+    restore_session_scope(id, None, None);
+    assert!(session_scope_policy(id).is_none());
+    assert!(!session_scope_entry_present(id));
+}

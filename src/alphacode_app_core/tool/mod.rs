@@ -77,9 +77,11 @@ mod naabu;
 mod nikto;
 mod nmap;
 mod nuclei;
+mod oob;
 mod open;
 mod patch;
 mod plan;
+mod probe;
 mod python;
 mod qsreplace;
 mod rawhttp;
@@ -115,7 +117,7 @@ use crate::alphacode_message_types::ToolDefinition;
 use anyhow::Result;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::{LazyLock, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 
@@ -131,40 +133,67 @@ pub(crate) use session_search::spawn_recent_index_warmup;
 /// this independent cap keeps accidental DOM dumps, search results, and logs
 /// from consuming an entire turn.
 const MAX_TOOL_OUTPUT_CHARS: usize = 30_000;
+/// Keep aggregate inline image payloads within the same bound as batch images.
+const MAX_TOOL_IMAGE_BYTES: usize = 28 * 1024 * 1024;
+/// Tool names are short identifiers; cap recovery work for malformed calls.
+const MAX_TOOL_NAME_BYTES: usize = 256;
 
 fn cap_tool_output(mut output: ToolOutput) -> ToolOutput {
-    // Byte length is a lower bound on character count. Only non-ASCII output
-    // longer than the cap in bytes needs a character scan to decide.
-    if output.output.len() <= MAX_TOOL_OUTPUT_CHARS
-        || (!output.output.is_ascii() && output.output.chars().count() <= MAX_TOOL_OUTPUT_CHARS)
-    {
-        return output;
+    let mut remaining = MAX_TOOL_IMAGE_BYTES;
+    let mut omitted_images = 0usize;
+    output.images.retain(|image| {
+        if image.data.len() > remaining {
+            omitted_images += 1;
+            remaining = 0;
+            false
+        } else {
+            remaining -= image.data.len();
+            true
+        }
+    });
+    if omitted_images > 0 {
+        use std::fmt::Write as _;
+        let _ = write!(
+            output.output,
+            "\n\n[{omitted_images} image attachment(s) omitted: aggregate inline image data exceeded 28 MiB. Use a saved image path if available, or request a smaller capture.]"
+        );
+        output.title = Some(match output.title.take() {
+            Some(title) => format!("{title} · images omitted"),
+            None => "images omitted".to_string(),
+        });
     }
 
-    // Keep the useful opening context and final summary, while leaving room
-    // for a short, actionable notice.
-    const NOTICE: &str = "\n\n[Tool output capped at 30000 characters. Use a narrower query or read the result in smaller ranges.]\n\n";
-    let keep = MAX_TOOL_OUTPUT_CHARS.saturating_sub(NOTICE.chars().count());
-    let head_chars = keep.saturating_mul(4) / 5;
-    let tail_chars = keep.saturating_sub(head_chars);
-    let head_end = output
-        .output
-        .char_indices()
-        .nth(head_chars)
-        .map_or(output.output.len(), |(index, _)| index);
-    let tail_start = output
-        .output
-        .char_indices()
-        .rev()
-        .nth(tail_chars - 1)
-        .map_or(0, |(index, _)| index);
-    let head = &output.output[..head_end];
-    let tail = &output.output[tail_start..];
-    output.output = format!("{head}{NOTICE}{tail}");
-    output.title = Some(match output.title.take() {
-        Some(title) => format!("{title} · output capped"),
-        None => "output capped".to_string(),
-    });
+    // Byte length is a lower bound on character count. Only non-ASCII output
+    // longer than the cap in bytes needs a character scan to decide.
+    if output.output.len() > MAX_TOOL_OUTPUT_CHARS
+        && (output.output.is_ascii() || output.output.chars().count() > MAX_TOOL_OUTPUT_CHARS)
+    {
+        // Keep the useful opening context and final summary, while leaving room
+        // for a short, actionable notice.
+        const NOTICE: &str = "\n\n[Tool output capped at 30000 characters. Use a narrower query or read the result in smaller ranges.]\n\n";
+        let keep = MAX_TOOL_OUTPUT_CHARS.saturating_sub(NOTICE.chars().count());
+        let head_chars = keep.saturating_mul(4) / 5;
+        let tail_chars = keep.saturating_sub(head_chars);
+        let head_end = output
+            .output
+            .char_indices()
+            .nth(head_chars)
+            .map_or(output.output.len(), |(index, _)| index);
+        let tail_start = output
+            .output
+            .char_indices()
+            .rev()
+            .nth(tail_chars - 1)
+            .map_or(0, |(index, _)| index);
+        let head = &output.output[..head_end];
+        let tail = &output.output[tail_start..];
+        output.output = format!("{head}{NOTICE}{tail}");
+        output.title = Some(match output.title.take() {
+            Some(title) => format!("{title} · output capped"),
+            None => "output capped".to_string(),
+        });
+    }
+
     output
 }
 
@@ -383,21 +412,24 @@ pub(crate) fn describe_received_arguments(input: &Value) -> String {
 /// Convert a camelCase identifier to snake_case; `None` when the key has no
 /// interior uppercase letters (already snake/lower-case) or would be unchanged.
 fn camel_case_to_snake_case(key: &str) -> Option<String> {
-    if key.is_empty() || !key.chars().any(|c| c.is_ascii_uppercase()) {
+    let bytes = key.as_bytes();
+    if !bytes.iter().any(u8::is_ascii_uppercase) {
         return None;
     }
-    let mut out = String::with_capacity(key.len() + 2);
-    for (index, ch) in key.char_indices() {
-        if ch.is_ascii_uppercase() {
-            if index > 0 && !out.ends_with('_') {
-                out.push('_');
+    let mut out = Vec::with_capacity(key.len().saturating_add(2));
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte.is_ascii_uppercase() {
+            if index > 0 && out.last() != Some(&b'_') {
+                out.push(b'_');
             }
-            out.push(ch.to_ascii_lowercase());
+            out.push(byte.to_ascii_lowercase());
         } else {
-            out.push(ch);
+            out.push(byte);
         }
     }
-    if out == key { None } else { Some(out) }
+    String::from_utf8(out)
+        .ok()
+        .filter(|converted| converted != key)
 }
 
 /// Provider-quirk recovery: some models are trained on harnesses whose tool
@@ -1036,6 +1068,26 @@ struct ResolvedToolCall {
     action: Option<String>,
 }
 
+/// One cached tool definition plus the raw parameter schema dispatch
+/// validates against. Tool schemas/descriptions are static per registered
+/// instance (no tool overrides `to_definition`, and no
+/// `parameters_schema` reads mutable state), so the pair is built once per
+/// registration instead of on every request/dispatch. The `Weak` identity
+/// check makes replacement under the same registry name (dynamic
+/// registration, test-mode swap) invalidate the entry, and a dropped tool
+/// can never be confused with a new allocation reusing its address.
+struct CachedToolDefinition {
+    tool: Weak<dyn Tool>,
+    definition: Arc<ToolDefinition>,
+    parameter_schema: Arc<Value>,
+}
+
+/// Process-wide: base tools are shared `Arc`s across registries, and the
+/// `Weak` identity check keeps same-name tools from different registries
+/// correct (they rebuild rather than share a stale entry).
+static DEFINITION_CACHE: LazyLock<StdRwLock<HashMap<String, CachedToolDefinition>>> =
+    LazyLock::new(|| StdRwLock::new(HashMap::new()));
+
 /// Registry of available tools (Arc-wrapped for sharing)
 ///
 /// Clone creates a fresh CompactionManager so each subagent gets independent
@@ -1173,6 +1225,8 @@ impl Registry {
                 httpflow::HttpFlowTool::new,
             );
             Self::insert_tool(&mut m, "http", rawhttp::HttpTool);
+            Self::insert_tool(&mut m, "oob", oob::OobTool::default());
+            Self::insert_tool(&mut m, "probe", probe::ProbeTool::new());
             Self::insert_tool(
                 &mut m,
                 "authorization_review",
@@ -1468,10 +1522,89 @@ impl Registry {
         let forced = allowed_tools.cloned().unwrap_or_default();
         let promoted = tool_help::promoted_tools(session_id);
         let selection = disclosure::DisclosureSelection::new();
-        self.definitions_filtered(allowed_tools, |name| {
-            !disabled_tools.contains(name) && selection.is_visible(name, policy, &forced, &promoted)
-        })
-        .await
+        let defs = self
+            .definitions_filtered(allowed_tools, |name| {
+                !disabled_tools.contains(name)
+                    && selection.is_visible(name, policy, &forced, &promoted)
+            })
+            .await;
+        // An allowlist is force-visible, so a config-generated list naming
+        // most of the registry silently defeats progressive disclosure and
+        // re-advertises every schema each request. The allowlist source
+        // (explicit flag vs generated config) is not distinguishable at
+        // this layer, so behaviour is unchanged; surface the cost instead.
+        if let Some(extended) = disclosure::forced_extended_warning_count(policy, &forced) {
+            let advertised = defs.len();
+            let tokens = ToolDefinition::aggregate_prompt_token_estimate(&defs);
+            crate::logging::warn_throttled_with("forced-allowlist-disclosure", || {
+                format!(
+                    "tool allowlist force-advertises {extended} extended-tier tools, defeating \
+                     progressive disclosure: {advertised} tool definitions (~{tokens} schema \
+                     tokens) are sent on every request. Narrow the allowlist or remove it to \
+                     restore on-demand disclosure."
+                )
+            });
+        }
+        defs
+    }
+
+    /// Cached `(definition, raw parameter schema)` for one registered tool,
+    /// built on first use. The definition carries the registry key as its
+    /// name (MCP tools register as `mcp__server__tool` while `Tool::name`
+    /// returns the raw name) and the required-argument contract derived
+    /// from the schema, exactly as the uncached path built it.
+    fn cached_definition(
+        &self,
+        name: &str,
+        tool: &Arc<dyn Tool>,
+    ) -> (Arc<ToolDefinition>, Arc<Value>) {
+        {
+            let cache = DEFINITION_CACHE
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = cache.get(name)
+                && entry
+                    .tool
+                    .upgrade()
+                    .is_some_and(|cached| Arc::ptr_eq(&cached, tool))
+            {
+                return (entry.definition.clone(), entry.parameter_schema.clone());
+            }
+        }
+        let raw_schema = tool.parameters_schema();
+        let mut def = ToolDefinition {
+            name: tool.name().to_string(),
+            description: tool.description().to_string(),
+            input_schema: crate::alphacode_tool_core::ensure_intent_in_schema(raw_schema.clone()),
+        };
+        if def.name != name {
+            def.name = name.to_string();
+        }
+        // State the mandatory arguments in prose as well as in the JSON
+        // schema's `required` array. Providers and models vary in how much
+        // weight they give `required`, and a call that omits a mandatory
+        // field is the single most common tool error — it costs a full
+        // round-trip to discover. Deriving this from each tool's own schema
+        // keeps it correct with zero per-tool upkeep.
+        if let Some(contract) = required_argument_contract(&def.input_schema, &def.description) {
+            def.description.push_str(&contract);
+        }
+        let entry = CachedToolDefinition {
+            tool: Arc::downgrade(tool),
+            definition: Arc::new(def),
+            parameter_schema: Arc::new(raw_schema),
+        };
+        let pair = (entry.definition.clone(), entry.parameter_schema.clone());
+        let mut cache = DEFINITION_CACHE
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Bound growth from register/unregister churn: dead entries (tool
+        // dropped, name not re-registered) are pruned on insert.
+        if cache.len() > 256 {
+            cache.retain(|_, cached| cached.tool.strong_count() > 0);
+        }
+        cache.insert(name.to_string(), entry);
+        pair
     }
 
     /// Avoid building schemas for tools excluded from this request.
@@ -1483,32 +1616,21 @@ impl Registry {
     where
         F: Fn(&str) -> bool,
     {
-        let tools = self.tools.read().await;
-        let mut defs: Vec<ToolDefinition> = tools
+        // Snapshot the included tools under the read lock, then build/clone
+        // definitions after dropping it: schema construction must not block
+        // registration or dispatch, and excluded tools never build schemas.
+        let included: Vec<(String, Arc<dyn Tool>)> = {
+            let tools = self.tools.read().await;
+            tools
+                .iter()
+                .filter(|(name, _)| allowed_tools.map(|set| set.contains(*name)).unwrap_or(true))
+                .filter(|(name, _)| include(name))
+                .map(|(name, tool)| (name.clone(), tool.clone()))
+                .collect()
+        };
+        let mut defs: Vec<ToolDefinition> = included
             .iter()
-            .filter(|(name, _)| allowed_tools.map(|set| set.contains(*name)).unwrap_or(true))
-            .filter(|(name, _)| include(name))
-            .map(|(name, tool)| {
-                let mut def = tool.to_definition();
-                // Use registry key as the tool name (important for MCP tools where
-                // the registry key is "mcp__server__tool" but Tool::name() returns
-                // just the raw tool name)
-                if def.name != *name {
-                    def.name = name.clone();
-                }
-                // State the mandatory arguments in prose as well as in the
-                // JSON schema's `required` array. Providers and models vary in
-                // how much weight they give `required`, and a call that omits a
-                // mandatory field is the single most common tool error — it
-                // costs a full round-trip to discover. Deriving this from each
-                // tool's own schema keeps it correct with zero per-tool upkeep.
-                if let Some(contract) =
-                    required_argument_contract(&def.input_schema, &def.description)
-                {
-                    def.description.push_str(&contract);
-                }
-                def
-            })
+            .map(|(name, tool)| (*self.cached_definition(name, tool).0).clone())
             .collect();
 
         // Sort by name for deterministic ordering - critical for prompt cache hits
@@ -1567,6 +1689,12 @@ impl Registry {
     fn resolve_tool_call(name: &str, tools: &HashMap<String, Arc<dyn Tool>>) -> ResolvedToolCall {
         let canonical = Self::resolve_tool_name(name);
         if tools.contains_key(canonical) {
+            return ResolvedToolCall {
+                name: canonical.to_string(),
+                action: None,
+            };
+        }
+        if name.len() > MAX_TOOL_NAME_BYTES {
             return ResolvedToolCall {
                 name: canonical.to_string(),
                 action: None,
@@ -1637,6 +1765,9 @@ impl Registry {
     /// prefix/substring containment, then bounded edit distance. Helps the
     /// model recover from hallucinated tool names (#104).
     fn closest_tool_names(name: &str, available: &[&str]) -> Vec<String> {
+        if name.len() > MAX_TOOL_NAME_BYTES {
+            return Vec::new();
+        }
         let needle = name.trim().to_ascii_lowercase();
         if needle.is_empty() {
             return Vec::new();
@@ -1855,11 +1986,23 @@ impl Registry {
         mut input: Value,
         ctx: ToolContext,
     ) -> Result<ToolOutput> {
+        anyhow::ensure!(
+            name.len() <= MAX_TOOL_NAME_BYTES,
+            "Tool name is too long; expected at most {MAX_TOOL_NAME_BYTES} bytes."
+        );
         // Last line of defense: normalize provider quirks here so *every*
         // caller (agent loops, batch, SDK bridge, server actions) benefits,
         // even if it forgot to normalize. Stringified JSON, single-wrapped
         // arrays, bare URLs, and null/empty all become objects.
         input = crate::alphacode_message_types::ToolCall::normalize_input_to_object(input);
+        // Duplicate-mutation override: consumed by the registry's
+        // engagement guard, never passed to the tool, and
+        // stripped before failure hashing
+        // so an override retry is the same call, not a new shape.
+        let allow_duplicate_mutation = input
+            .as_object_mut()
+            .and_then(|object| object.remove("allow_duplicate_mutation"))
+            .is_some_and(|value| value == Value::Bool(true));
         let recovered_key_forms = normalize_argument_key_camel_case(&mut input);
         if recovered_key_forms > 0 {
             crate::logging::info(&format!(
@@ -1930,7 +2073,8 @@ impl Registry {
 
         // Normalize before failure hashing, preflight, hooks and dispatch so
         // every consumer sees the same schema-backed scalar values.
-        let parameter_schema = tool.parameters_schema();
+        // Reuse the cached raw schema instead of rebuilding it per call.
+        let parameter_schema = self.cached_definition(resolved_name, &tool).1;
         let recovered_structured_fields =
             schema_preflight::normalize_structured_arguments(&parameter_schema, &mut input);
         if recovered_structured_fields > 0 {
@@ -2169,8 +2313,37 @@ impl Registry {
 
         let engagement_reserved =
             crate::engagement_runtime::reserve(&ctx.session_id, &ctx.tool_call_id, resolved_name)?;
+        // Duplicate side-effect guard (engagement only, warning-
+        // only): a mutating request whose fingerprint already
+        // fired in this engagement is annotated with the prior
+        // receipt instead of silently re-firing. It never blocks:
+        // races, control/treatment pairs, retests and proof
+        // reproduction are legitimate identical mutations.
+        let duplicate_mutation_warning = if engagement_reserved {
+            crate::engagement_runtime::mutating_duplicate_warning(
+                &ctx.session_id,
+                &ctx.tool_call_id,
+                resolved_name,
+                &input,
+                allow_duplicate_mutation,
+            )
+        } else {
+            None
+        };
+        if let Some(warning) = &duplicate_mutation_warning {
+            crate::logging::warn(&format!("{warning} [session {}]", ctx.session_id));
+        }
+        // Operator/custom access headers are injected at dispatch,
+        // after the model produced its input, so their values reach
+        // the wire without entering model context or the transcript.
+        // Only the executed clone carries them; journaling below
+        // still sees the model-authored input.
+        let mut exec_input = input.clone();
+        if matches!(resolved_name, "httpflow" | "probe") {
+            crate::engagement_runtime::inject_registered_headers(&ctx.session_id, &mut exec_input);
+        }
         let started_at = std::time::Instant::now();
-        let result = tool.execute(input.clone(), ctx.clone()).await;
+        let result = tool.execute(exec_input, ctx.clone()).await;
         let result = if resolved_name == "bash" {
             result.and_then(bash::CommandFailure::check)
         } else {
@@ -2250,6 +2423,11 @@ impl Registry {
                 return Err(error);
             }
         };
+
+        if let Some(warning) = &duplicate_mutation_warning {
+            output.output.push_str("\n\n[engagement] ");
+            output.output.push_str(warning);
+        }
 
         if checkpoint_due {
             crate::logging::info(
@@ -2725,3 +2903,78 @@ impl Registry {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod definition_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingTool {
+        schema: Value,
+        builds: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for CountingTool {
+        fn name(&self) -> &str {
+            "counting"
+        }
+        fn description(&self) -> &str {
+            "counting fixture"
+        }
+        fn parameters_schema(&self) -> Value {
+            self.builds.fetch_add(1, Ordering::Relaxed);
+            self.schema.clone()
+        }
+        async fn execute(&self, _: Value, _: ToolContext) -> Result<ToolOutput> {
+            Ok(ToolOutput::new("ok"))
+        }
+    }
+
+    fn counting(schema: Value) -> (Arc<dyn Tool>, Arc<AtomicUsize>) {
+        let builds = Arc::new(AtomicUsize::new(0));
+        (
+            Arc::new(CountingTool {
+                schema,
+                builds: builds.clone(),
+            }),
+            builds,
+        )
+    }
+
+    #[tokio::test]
+    async fn definitions_are_built_once_and_rebuilt_on_replacement() {
+        let registry = Registry::empty();
+        let (tool, builds) = counting(serde_json::json!({
+            "type": "object",
+            "required": ["command"],
+            "properties": {"command": {"type": "string"}}
+        }));
+        registry.register("counting".into(), tool).await;
+
+        let first = registry.definitions(None).await;
+        let second = registry.definitions(None).await;
+        assert_eq!(builds.load(Ordering::Relaxed), 1, "schema built once");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].name, second[0].name);
+        assert_eq!(first[0].description, second[0].description);
+        assert_eq!(first[0].input_schema, second[0].input_schema);
+        // The required-argument contract is part of the cached definition.
+        assert!(first[0].description.contains("command"));
+
+        // Replacing the tool under the same name invalidates by identity.
+        let (replacement, replacement_builds) = counting(serde_json::json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}}
+        }));
+        registry.register("counting".into(), replacement).await;
+        let third = registry.definitions(None).await;
+        assert_eq!(replacement_builds.load(Ordering::Relaxed), 1);
+        assert!(third[0].input_schema["properties"].get("path").is_some());
+        assert!(third[0].input_schema["properties"].get("command").is_none());
+
+        // Unregistering removes the definition entirely.
+        registry.unregister("counting").await;
+        assert!(registry.definitions(None).await.is_empty());
+    }
+}

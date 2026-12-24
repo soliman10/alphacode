@@ -148,11 +148,15 @@ impl Tool for DnsxTool {
                 },
                 "threads": {
                     "type": "integer",
-                    "description": "Number of concurrent threads. Default: 100."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_WORKERS,
+                    "description": "Number of concurrent threads (1 to 500). Default: 100."
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "DNS query timeout in seconds. Default: 5."
+                    "minimum": 1,
+                    "maximum": super::recon_common::MAX_RECON_TIMEOUT_SECS,
+                    "description": "DNS query timeout in seconds (1 to 300). Default: 5."
                 }
             }
         })
@@ -303,11 +307,12 @@ fn build_args(params: &DnsxInput) -> Result<Vec<String>> {
         args.push(resolvers.clone());
     }
 
-    let threads = params.threads.unwrap_or(DEFAULT_THREADS);
+    let threads =
+        super::recon_common::positive_worker_count(params.threads, DEFAULT_THREADS, "dnsx")?;
     args.push("-threads".to_string());
     args.push(threads.to_string());
 
-    let timeout = params.timeout.unwrap_or(DEFAULT_TIMEOUT);
+    let timeout = super::recon_common::recon_timeout_secs(params.timeout, DEFAULT_TIMEOUT, "dnsx")?;
     args.push("-timeout".to_string());
     args.push(timeout.to_string());
 
@@ -332,8 +337,10 @@ mod tests {
 
     #[test]
     fn test_build_args_with_list() {
+        let list_file = tempfile::NamedTempFile::new().expect("list fixture");
+        let list_path = list_file.path().to_string_lossy().into_owned();
         let input = DnsxInput {
-            list: Some("subs.txt".to_string()),
+            list: Some(list_path.clone()),
             targets: vec![],
             a: true,
             aaaa: false,
@@ -353,7 +360,7 @@ mod tests {
         };
         let args = build_args(&input).expect("build_args");
         assert!(args.contains(&"-l".to_string()));
-        assert!(args.contains(&"subs.txt".to_string()));
+        assert!(args.contains(&list_path));
         assert!(args.contains(&"-a".to_string()));
     }
 

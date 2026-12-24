@@ -30,6 +30,51 @@ struct ToolResultRecording<'a> {
 const STREAM_OUTPUT_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(24);
 const STREAM_OUTPUT_FLUSH_BYTES: usize = 96;
 
+/// Soft cap on provider iterations inside one user turn. Each
+/// iteration is a full model call; legitimate long work fits well
+/// inside this, while a turn that keeps re-verifying finished work
+/// (complete -> summarise -> re-check -> ...) is cut off with a
+/// labelled partial instead of running until killed from outside.
+const MAX_TURN_ITERATIONS: u32 = 250;
+
+/// Done-latch rejections tolerated inside one turn before the turn is
+/// force-ended. The latch already refuses new action calls once the
+/// tracked work is complete; a model that keeps trying anyway gets
+/// two refusals to take the hint and summarise, then the turn ends
+/// with a labelled partial rather than looping on rejections.
+const MAX_DONE_LATCH_REJECTIONS: u32 = 2;
+
+fn turn_iteration_cap_reached(iteration_count: u32) -> bool {
+    iteration_count > MAX_TURN_ITERATIONS
+}
+
+fn done_latch_force_break(rejections: u32) -> bool {
+    rejections >= MAX_DONE_LATCH_REJECTIONS
+}
+
+/// Final text for a force-ended turn: the partial label first, then
+/// whatever the model last said, so the stop is never mistaken for a
+/// clean completion.
+fn partial_turn_text(reason: &str, last_visible_text: &str) -> String {
+    let last = last_visible_text.trim();
+    if last.is_empty() {
+        format!("PARTIAL — {reason}.")
+    } else {
+        format!("PARTIAL — {reason}.\n\n{last}")
+    }
+}
+
+/// Outcome of the pre-execution gates for one tool call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrepareToolCallOutcome {
+    /// The call may proceed to execution.
+    Cleared,
+    /// A gate recorded a final ToolResult; do not execute.
+    Blocked,
+    /// Blocked specifically by the done latch (tracked work complete).
+    DoneLatchRejected,
+}
+
 /// Batch tiny model deltas before writing to stdout. Flushing for every token
 /// can turn a fast stream into hundreds of terminal system calls per second.
 fn flush_stream_output(pending: &mut String, last_flush: &mut Instant) -> Result<()> {
@@ -122,6 +167,17 @@ impl Agent {
         // change. Rebuilding them on every iteration wastes ~50ms of CPU and
         // produces identical bytes that the provider's KV cache already ignores.
         let mut node_stack_observed = false;
+        let mut node_stack_scan = super::turn_execution::ObservedNodeStackScan::default();
+        // A trivial greeting turn advertises zero tools and skips the
+        // capability brief (mirroring compact context, where trivial
+        // chat already selects no tools). Selection is per-turn and
+        // `tool_definitions` is never called for it, so an empty set
+        // cannot poison the locked snapshot for later real requests.
+        // If the model still emits a tool call, the continuation check
+        // below restores tools and the brief for the next iteration.
+        let mut trivial_chat_turn =
+            super::turn_execution::trivial_chat_without_tool_continuation(&self.session.messages);
+        let mut turn_start_message_count = self.session.messages.len();
         let mut cached_static_prompt: Option<(
             std::sync::Arc<crate::prompt::SplitSystemPrompt>,
             crate::prompt::PromptTier,
@@ -130,12 +186,31 @@ impl Agent {
         let mut cached_tool_tokens: Option<usize> = None;
         let mut cached_capability_names: Option<Vec<String>> = None;
         let mut cached_capability_brief: Option<String> = None;
+        let mut cached_request_dynamic_prompt: Option<String> = None;
         let open_mission = self.open_mission();
         let mut ctf_continuations = std::collections::HashSet::new();
         let mut iteration_count: u32 = 0;
+        let mut done_latch_rejections: u32 = 0;
+        let mut last_visible_text = String::new();
         let mut last_save_time = Instant::now();
         loop {
             iteration_count += 1;
+            if turn_iteration_cap_reached(iteration_count) {
+                logging::warn(&format!(
+                    "Turn force-ended at the {MAX_TURN_ITERATIONS}-iteration soft cap"
+                ));
+                final_text = partial_turn_text(
+                    &format!(
+                        "turn stopped at the {MAX_TURN_ITERATIONS}-iteration limit; \
+                         work may be incomplete"
+                    ),
+                    &last_visible_text,
+                );
+                if print_output {
+                    println!("\n[turn ended] {final_text}");
+                }
+                break;
+            }
             // Periodic session auto-save: persist every N tool iterations so
             // a crash or power loss during a long turn loses at most N tool
             // results instead of the entire turn. This is critical for
@@ -179,6 +254,9 @@ impl Agent {
                 cached_tools = None;
                 cached_tool_tokens = None;
                 cached_capability_brief = None;
+                cached_request_dynamic_prompt = None;
+                node_stack_scan.reset();
+                turn_start_message_count = self.session.messages.len();
                 if print_output {
                     let tokens_str = event
                         .pre_tokens
@@ -197,29 +275,62 @@ impl Agent {
                 cached_tools = None;
                 cached_tool_tokens = None;
                 cached_capability_brief = None;
+                cached_request_dynamic_prompt = None;
             }
-            if !node_stack_observed && super::prompting::observed_node_stack(&self.session.messages)
+            if trivial_chat_turn
+                && self.session.messages
+                    [turn_start_message_count.min(self.session.messages.len())..]
+                    .iter()
+                    .any(|message| {
+                        message.content.iter().any(|block| {
+                            matches!(
+                                block,
+                                ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
+                            )
+                        })
+                    })
             {
+                // A tool continuation is pending after all: restore the
+                // full tool set and capability brief from here on.
+                trivial_chat_turn = false;
+                cached_tools = None;
+                cached_tool_tokens = None;
+                cached_capability_brief = None;
+                cached_request_dynamic_prompt = None;
+            }
+            if !node_stack_observed && node_stack_scan.check(&self.session.messages) {
                 node_stack_observed = true;
                 cached_static_prompt = None;
                 cached_tools = None;
                 cached_tool_tokens = None;
                 cached_capability_brief = None;
+                cached_request_dynamic_prompt = None;
+            }
+            if cached_tools.is_none() {
+                cached_capability_names = None;
+            }
+            if cached_capability_names.is_none() && !trivial_chat_turn {
+                cached_capability_names = Some(self.session_capability_names().await);
+            }
+            let capability_names = cached_capability_names.as_deref().unwrap_or_default();
+            if cached_tools.is_none() && trivial_chat_turn {
+                cached_tools = Some(Arc::new(Vec::new()));
             }
             if cached_tools.is_none() {
                 // Tool registry names and their policy-filtered capability
                 // list are stable with this per-turn tool snapshot. Resolve
                 // them once instead of taking the registry lock, cloning all
                 // names and sorting them again for every provider iteration.
-                cached_capability_names = None;
                 let definitions = self.tool_definitions().await;
                 let task =
                     super::prompting::latest_task_text(&self.session.messages).unwrap_or_default();
                 let mut selected = if self.uses_compact_context() {
                     let query = super::prompting::adaptive_tool_query(&task, node_stack_observed);
+                    let compact_definitions = self.compacted_tool_definitions(&definitions);
                     Arc::new(
-                        super::turn_execution::context_adaptive_tools_with_promotions(
+                        super::turn_execution::context_adaptive_tools_with_compact_promotions(
                             &definitions,
+                            &compact_definitions,
                             &query,
                             self.provider.context_window(),
                             &crate::tool::tool_help::promoted_tools(&self.session.id),
@@ -229,15 +340,12 @@ impl Agent {
                     definitions
                 };
                 self.include_task_browser(&mut selected, &task).await;
+                self.include_task_desktop(&mut selected, &task).await;
+                super::turn_execution::retain_available_tool_definitions(
+                    &mut selected,
+                    capability_names,
+                );
                 cached_tools = Some(selected);
-            }
-            if cached_capability_names.is_none() {
-                cached_capability_names = Some(self.session_capability_names().await);
-            }
-            let capability_names = cached_capability_names.as_deref().unwrap_or_default();
-            // Drop removed or newly restricted tools even while schemas are locked.
-            if let Some(cached) = cached_tools.as_mut() {
-                super::turn_execution::retain_available_tool_definitions(cached, capability_names);
             }
             // `cached_tools` is always populated by the block above; the
             // empty fallback replaces a panic with a tool-less iteration
@@ -266,15 +374,20 @@ impl Agent {
                 (sp, tier)
             };
             let capability_brief = cached_capability_brief.get_or_insert_with(|| {
-                crate::tool::capabilities::request_brief(
-                    capability_names,
-                    tools,
-                    self.uses_compact_context(),
-                    self.provider.handles_tools_internally(),
-                )
+                if trivial_chat_turn {
+                    String::new()
+                } else {
+                    crate::tool::capabilities::request_brief(
+                        capability_names,
+                        tools,
+                        self.uses_compact_context(),
+                        self.provider.handles_tools_internally(),
+                    )
+                }
             });
-            let request_dynamic_prompt =
-                format!("{}{}", split_prompt.dynamic_part, capability_brief);
+            let request_dynamic_prompt = cached_request_dynamic_prompt.get_or_insert_with(|| {
+                format!("{}{}", split_prompt.dynamic_part, capability_brief)
+            });
             self.log_prompt_prefix_accounting(
                 &split_prompt,
                 tools,
@@ -289,9 +402,10 @@ impl Agent {
             // false-positive violations every turn (prior turn's memory ≠ current history prefix).
             self.record_client_cache_request(&messages);
 
-            // The request snapshot now owns everything the provider needs. Drop
-            // the session's derived transcript copy before the network wait.
-            self.session.release_provider_messages_cache();
+            // The session's derived transcript copy is deliberately kept:
+            // releasing it here forced the next iteration to re-derive
+            // every message body, defeating the active-tail cache. The
+            // retained tail is exactly what the next snapshot clones.
 
             // Inject memory as a user message at the end (preserves cache prefix).
             // Only allocate the messages_with_memory Vec when memory is present;
@@ -345,7 +459,7 @@ impl Agent {
                     send_messages,
                     tools,
                     &split_prompt.static_part,
-                    &request_dynamic_prompt,
+                    request_dynamic_prompt.as_str(),
                     self.provider_session_id.as_deref(),
                 )
                 .await
@@ -407,10 +521,12 @@ impl Agent {
             drop(messages);
             drop(split_prompt);
 
-            logging::info(&format!(
-                "API stream opened in {:.2}s",
-                api_start.elapsed().as_secs_f64()
-            ));
+            if logging::logging_enabled() {
+                logging::info(&format!(
+                    "API stream opened in {:.2}s",
+                    api_start.elapsed().as_secs_f64()
+                ));
+            }
             log_agent_provider_stream_lifecycle(
                 logging::LogLevel::Info,
                 self,
@@ -589,6 +705,9 @@ impl Agent {
             self.recover_text_wrapped_tool_call(&mut text_content, &mut tool_calls);
 
             let visible_text_is_empty = text_content.trim().is_empty();
+            if !visible_text_is_empty {
+                last_visible_text = text_content.clone();
+            }
 
             // Add assistant message to history. Avoid persisting whitespace-only text as a
             // successful visible answer: some OpenRouter/Kimi tool continuations can finish
@@ -851,7 +970,7 @@ impl Agent {
 
             let mut cleared_tool_calls: Vec<ToolCall> = Vec::with_capacity(tool_calls.len());
             for mut tc in tool_calls {
-                if self
+                match self
                     .prepare_tool_call(
                         &mut tc,
                         &message_id,
@@ -862,7 +981,11 @@ impl Agent {
                     )
                     .await?
                 {
-                    cleared_tool_calls.push(tc);
+                    PrepareToolCallOutcome::Cleared => cleared_tool_calls.push(tc),
+                    PrepareToolCallOutcome::DoneLatchRejected => {
+                        done_latch_rejections += 1;
+                    }
+                    PrepareToolCallOutcome::Blocked => {}
                 }
             }
 
@@ -1043,6 +1166,26 @@ impl Agent {
                 self.session.save()?;
             }
 
+            // Done-latch force-break: the tracked work is complete and
+            // the model kept issuing action calls through two refusals.
+            // Cleared calls above still executed and every call has a
+            // recorded result, so history stays valid; the turn now
+            // ends as a labelled partial instead of looping.
+            if done_latch_force_break(done_latch_rejections) {
+                logging::warn(&format!(
+                    "Turn force-ended after {done_latch_rejections} done-latch rejections"
+                ));
+                final_text = partial_turn_text(
+                    "tracked work is complete and further action calls were refused; \
+                     ending with the recorded state",
+                    &last_visible_text,
+                );
+                if print_output {
+                    println!("\n[turn ended] {final_text}");
+                }
+                break;
+            }
+
             if print_output {
                 println!();
             } // Check for soft interrupts (e.g. Telegram messages) and inject them for the next turn
@@ -1074,9 +1217,12 @@ impl Agent {
 
     /// Sequentially run all pre-execution gates for one tool call: input
     /// normalization, static validation, allow-list, SDK-executed results,
-    /// goal-contract enforcement, and budget enforcement. Returns `true` when
-    /// the call may proceed to execution; `false` when a gate already recorded
-    /// a final ToolResult for it (rejection, short-circuit). This is the
+    /// goal-contract enforcement, and budget enforcement. Returns
+    /// [`PrepareToolCallOutcome::Cleared`] when the call may proceed to
+    /// execution; otherwise a gate already recorded a final ToolResult
+    /// for it (rejection, short-circuit), with done-latch refusals
+    /// distinguished so the turn loop can force-end a model that keeps
+    /// issuing action calls after its tracked work completed. This is the
     /// extraction of the per-call gate block that used to live inline in
     /// `run_turn`'s serial tool loop.
     async fn prepare_tool_call(
@@ -1087,7 +1233,7 @@ impl Agent {
         trace: bool,
         tool_results_dirty: &mut bool,
         sdk_tool_results: &mut std::collections::HashMap<String, (String, bool)>,
-    ) -> Result<bool> {
+    ) -> Result<PrepareToolCallOutcome> {
         // Normalize provider quirks (stringified JSON, single-wrapped
         // array, bare URL, null/empty) *before* validation so a
         // recoverable httpflow/webfetch/browser call executes instead
@@ -1113,6 +1259,9 @@ impl Agent {
             if print_output {
                 println!("\n  → {}", error_msg);
             }
+            // Validation errors enter history like any other tool result,
+            // so they get the same reinjection cap.
+            let error_msg = cap_tool_content_for_history(&tc.name, error_msg);
             self.add_message(
                 Role::User,
                 vec![ContentBlock::ToolResult {
@@ -1122,7 +1271,7 @@ impl Agent {
                 }],
             );
             *tool_results_dirty = true;
-            return Ok(false);
+            return Ok(PrepareToolCallOutcome::Blocked);
         }
 
         let is_native_tool = ALPHACODE_NATIVE_TOOLS.contains(&tc.name.as_str());
@@ -1178,7 +1327,7 @@ impl Agent {
                     }],
                 );
                 *tool_results_dirty = true;
-                return Ok(false);
+                return Ok(PrepareToolCallOutcome::Blocked);
             }
         }
 
@@ -1207,14 +1356,14 @@ impl Agent {
                 }],
             );
             *tool_results_dirty = true;
-            return Ok(false);
+            return Ok(PrepareToolCallOutcome::Blocked);
         }
 
         // Done latch (mission-less turns): this turn's tracked work is
         // fully completed, so new action calls are refused — the final
         // summary is the only remaining move. Same recording shape as the
         // goal rejection above.
-        if let Some(rejection_msg) = self.done_latch_rejection(&tc.name) {
+        if let Some(rejection_msg) = self.done_latch_rejection(&tc.name, Some(&tc.input)) {
             Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
                 session_id: self.session.id.clone(),
                 message_id: message_id.to_string(),
@@ -1233,7 +1382,7 @@ impl Agent {
                 }],
             );
             *tool_results_dirty = true;
-            return Ok(false);
+            return Ok(PrepareToolCallOutcome::DoneLatchRejected);
         }
 
         // Repetition short-circuit: a substantially identical read-only
@@ -1265,10 +1414,10 @@ impl Agent {
                 }],
             );
             *tool_results_dirty = true;
-            return Ok(false);
+            return Ok(PrepareToolCallOutcome::Blocked);
         }
 
-        Ok(true)
+        Ok(PrepareToolCallOutcome::Cleared)
     }
 
     /// Prepare is done: build the ToolContext, publish the Running status, and
@@ -1464,7 +1613,10 @@ impl Agent {
 
                 // Wrap with a tool-specific recovery hint before the
                 // error enters history (see agent_facing_error).
-                let error_msg = self.budget_enforcer.recovery_error(&tc.name, &tc.input, &e);
+                let error_msg = cap_tool_content_for_history(
+                    &tc.name,
+                    self.budget_enforcer.recovery_error(&tc.name, &tc.input, &e),
+                );
                 if trace {
                     eprintln!(
                         "[trace] tool_exec_error name={} id={} {}",
@@ -1533,6 +1685,35 @@ mod tests {
             timestamp: None,
             tool_duration_ms: Some(1),
         }
+    }
+
+    #[test]
+    fn turn_iteration_cap_is_a_soft_bound() {
+        assert!(!turn_iteration_cap_reached(1));
+        assert!(!turn_iteration_cap_reached(MAX_TURN_ITERATIONS));
+        assert!(turn_iteration_cap_reached(MAX_TURN_ITERATIONS + 1));
+    }
+
+    #[test]
+    fn done_latch_force_breaks_after_two_rejections() {
+        assert!(!done_latch_force_break(0));
+        assert!(!done_latch_force_break(1));
+        assert!(done_latch_force_break(2));
+        assert!(done_latch_force_break(3));
+    }
+
+    #[test]
+    fn partial_turn_text_labels_the_stop() {
+        assert_eq!(
+            partial_turn_text("budget spent", ""),
+            "PARTIAL — budget spent."
+        );
+        let labelled = partial_turn_text("budget spent", "  All checks passed.  ");
+        assert!(
+            labelled.starts_with("PARTIAL — budget spent."),
+            "{labelled}"
+        );
+        assert!(labelled.contains("All checks passed."), "{labelled}");
     }
 
     #[test]

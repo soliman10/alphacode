@@ -213,26 +213,26 @@ async fn investigation_structured_plan_derives_expected_steps_and_guides_unknown
         .execute(
             "investigation",
             json!({
-                "action":"plan",
-                "lead_id":lead_id,
-                "tool":"httpflow",
-                "input":{"url":"https://fixture.test/object"},
-                "experiment":{
-                    "expected_secure_behavior":"Removed member cannot read private data",
-                    "positive_control":"Current member reads the owned canary",
-                    "negative_control":"Unrelated member is denied",
-                    "success_oracle":"Removed member receives no private canary",
-                    "reopen_condition":"New evidence changes the identity or policy model",
-                    "attempt_budget":2,
-                    "request":{
-                        "method":"GET",
-                        "actor_label":"removed-member",
-                        "object_owner_label":"owner",
-                        "workflow_state":"revoked",
-                        "dimension":"workflow_state"
+                    "action":"plan",
+                    "lead_id":lead_id,
+                    "tool":"httpflow",
+                    "input":{"url":"https://fixture.test/object"},
+                    "experiment":{
+                        "expected_secure_behavior":"Removed member cannot read private data",
+                        "positive_control":"Current member reads the owned canary",
+                        "negative_control":"Unrelated member is denied",
+                        "success_oracle":"Removed member receives no private canary",
+                        "reopen_condition":"New evidence changes the identity or policy model",
+                        "attempt_budget":2,
+                        "request":{
+                            "method":"GET",
+                            "actor_label":"removed-member",
+                            "object_owner_label":"owner",
+                            "workflow_state":"revoked",
+            "dimension":"workflow_transition"
+                        }
                     }
-                }
-            }),
+                }),
             ctx,
         )
         .await
@@ -303,6 +303,17 @@ async fn unified_investigation_dispatch_observation_resume_and_budget_share_the_
     let proposal = registry.execute("investigation",json!({"action":"propose","asset":"https://fixture.test/object","category":"authorization","claim":"read might skip ownership"}),ctx.clone()).await.unwrap();
     let proposal: Value = serde_json::from_str(&proposal.output).unwrap();
     let lead = proposal["lead_id"].as_str().unwrap();
+    // `next` also auto-seeds coverage-gap leads. Rank the explicitly proposed
+    // lead first so this test deterministically checks the caller's planning
+    // target without depending on coverage seeding order.
+    registry
+        .execute(
+            "investigation",
+            json!({"action":"prioritize","lead_id":lead,"priority":{"information_gain":10000,"impact_potential":10000,"cost":0,"risk":0}}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
     let next = registry
         .execute("investigation", json!({"action":"next"}), ctx.clone())
         .await
@@ -449,14 +460,19 @@ async fn structured_research_reassessment_and_dispatch_budget_precede_side_effec
         .unwrap();
     let next: Value = serde_json::from_str(&next.output).unwrap();
     assert_eq!(next["lead"]["id"], lead);
-    // A completed dispatch is immutable even before its interpretation is recorded.
-    plan["experiment"]["attempt_budget"] = json!(30);
-    assert!(
-        registry
-            .execute("investigation", plan, ctx.clone())
-            .await
-            .is_err()
-    );
+    // A completed dispatch can be replanned. The prior plan is archived and
+    // its receipt remains available for interpretation. Set the revised cap to
+    // 3 so the third dispatch is the last allowed one and the fourth is blocked
+    // before any side effect.
+    plan["experiment"]["attempt_budget"] = json!(3);
+    registry
+        .execute("investigation", plan, ctx.clone())
+        .await
+        .unwrap();
+    let replanned = crate::engagement_runtime::read(&session).unwrap().unwrap();
+    let lead_state = &replanned.research.investigation.leads()[lead];
+    assert_eq!(lead_state.research.plan_revisions.len(), 1);
+    assert!(replanned.calls.contains_key(receipt));
     registry
         .execute(
             "investigation",
@@ -506,6 +522,14 @@ async fn structured_research_reassessment_and_dispatch_budget_precede_side_effec
         )
         .await
         .unwrap();
+    registry
+        .execute(
+            "investigation",
+            json!({"action":"execute","lead_id":lead}),
+            ctx.for_subcall("third".into()),
+        )
+        .await
+        .unwrap();
     assert!(
         registry
             .execute(
@@ -516,7 +540,7 @@ async fn structured_research_reassessment_and_dispatch_budget_precede_side_effec
             .await
             .is_err()
     );
-    assert_eq!(capture.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(capture.0.load(std::sync::atomic::Ordering::SeqCst), 3);
     // An interpretation cannot bypass the existing lifecycle/proof gate.
     assert!(registry.execute("investigation",json!({"action":"transition","lead_id":lead,"status":"supported","reason":"Controlled observation alone is not finding promotion"}),ctx.clone()).await.is_err());
     let spent = registry
@@ -530,7 +554,7 @@ async fn structured_research_reassessment_and_dispatch_budget_precede_side_effec
             .unwrap()
             .ledger
             .tool_calls,
-        2
+        3
     );
     scope::clear_session_scope(&session);
 }

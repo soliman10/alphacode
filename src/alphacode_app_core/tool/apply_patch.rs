@@ -1,7 +1,7 @@
 use super::diff_utils::{
     DIFF_MAX_INPUT_BYTES, build_file_touch_preview, file_within_diff_size_limit,
-    generate_diff_summary, generate_diff_summary_bounded, remove_file_if_matches,
-    write_text_atomically,
+    generate_diff_summary, generate_diff_summary_bounded, path_identity, read_editable_text,
+    remove_file_if_matches, write_text_atomically,
 };
 use super::edit::normalize_replacement_line_endings;
 use super::{Tool, ToolContext, ToolOutput};
@@ -11,6 +11,7 @@ use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::Path;
 
 pub struct ApplyPatchTool;
@@ -216,7 +217,7 @@ impl Tool for ApplyPatchTool {
         // the remaining optional fields.
         let (patch_text, intent) = extract_patch_text(&input)?;
         let intent = intent.or_else(|| {
-            serde_json::from_value::<ApplyPatchInput>(input.clone())
+            super::serde_coerce::from_value_ref::<ApplyPatchInput>(&input)
                 .ok()
                 .and_then(|p| p.intent)
         });
@@ -231,6 +232,12 @@ impl Tool for ApplyPatchTool {
         // if any target is protected so we never leave a half-applied patch.
         let risk_ctx =
             crate::alphacode_command_risk::RiskContext::from_env(ctx.working_dir.clone());
+        // A path may appear in several syntactically distinct directives (or
+        // through aliases such as `a/../b`). Preflight each resolved target
+        // once and reject conflicts before applying anything; otherwise an
+        // Add followed by Update/Delete can pass the initial checks and fail
+        // only after the first directive has already changed the filesystem.
+        let mut claimed_paths = HashSet::new();
         for hunk in &hunks {
             let targets: Vec<&String> = match hunk {
                 PatchHunk::AddFile { path, .. } => vec![path],
@@ -245,6 +252,12 @@ impl Tool for ApplyPatchTool {
             };
             for target in targets {
                 let resolved = ctx.resolve_path_guarded(Path::new(target))?;
+                if !claimed_paths.insert(path_identity(&resolved)) {
+                    anyhow::bail!(
+                        "Patch contains conflicting directives for '{}'. No changes applied.",
+                        target
+                    );
+                }
                 if crate::alphacode_command_risk::is_catastrophic_target(&resolved, &risk_ctx) {
                     return Err(anyhow::anyhow!(
                         "Refused: '{}' resolves to a protected path and must never be touched by an agent ({}). No changes applied.",
@@ -559,29 +572,37 @@ fn publish_file_touch(
 }
 
 async fn apply_update_chunks(path: &Path, chunks: &[UpdateFileChunk]) -> Result<(String, String)> {
-    let original_contents = tokio::fs::read_to_string(path).await?;
+    // Same 64 MiB cap as edit/multiedit: this path previously read the
+    // file unbounded, then allocated one String per line.
+    let original_contents = read_editable_text(path).await?;
     let ended_with_newline = original_contents.ends_with('\n');
-    let mut original_lines: Vec<String> = original_contents.split('\n').map(String::from).collect();
+    let mut original_lines: Vec<&str> = original_contents.split('\n').collect();
 
-    if original_lines.last().is_some_and(String::is_empty) {
+    if original_lines.last().is_some_and(|line| line.is_empty()) {
         original_lines.pop();
     }
 
     let replacements = compute_replacements(&original_lines, path, chunks)?;
-    let mut new_lines = apply_replacements(original_lines, &replacements);
+    let mut new_lines = apply_replacements(&original_lines, replacements);
 
-    if ended_with_newline && !new_lines.last().is_some_and(String::is_empty) {
-        new_lines.push(String::new());
-    } else if !ended_with_newline && new_lines.last().is_some_and(String::is_empty) {
+    if ended_with_newline && !new_lines.last().is_some_and(|line| line.is_empty()) {
+        new_lines.push(std::borrow::Cow::Borrowed(""));
+    } else if !ended_with_newline && new_lines.last().is_some_and(|line| line.is_empty()) {
         new_lines.pop();
     }
-    let new_contents =
-        normalize_replacement_line_endings(&original_contents, &new_lines.join("\n"));
+    let mut joined = String::with_capacity(original_contents.len());
+    for (index, line) in new_lines.iter().enumerate() {
+        if index > 0 {
+            joined.push('\n');
+        }
+        joined.push_str(line);
+    }
+    let new_contents = normalize_replacement_line_endings(&original_contents, &joined);
     Ok((original_contents, new_contents))
 }
 
 fn compute_replacements(
-    original_lines: &[String],
+    original_lines: &[&str],
     path: &Path,
     chunks: &[UpdateFileChunk],
 ) -> Result<Vec<(usize, usize, Vec<String>)>> {
@@ -607,7 +628,7 @@ fn compute_replacements(
         }
 
         if chunk.old_lines.is_empty() {
-            let insertion_idx = if original_lines.last().is_some_and(String::is_empty) {
+            let insertion_idx = if original_lines.last().is_some_and(|line| line.is_empty()) {
                 original_lines.len() - 1
             } else {
                 original_lines.len()
@@ -645,29 +666,67 @@ fn compute_replacements(
     Ok(replacements)
 }
 
-fn apply_replacements(
-    mut lines: Vec<String>,
-    replacements: &[(usize, usize, Vec<String>)],
-) -> Vec<String> {
-    for (start_idx, old_len, new_segment) in replacements.iter().rev() {
-        let start_idx = *start_idx;
-        let old_len = *old_len;
-
-        for _ in 0..old_len {
-            if start_idx < lines.len() {
-                lines.remove(start_idx);
+/// Splice replacements into the line list in one pass. The previous
+/// remove/insert-per-line shape memmoved the tail of the vector for
+/// every changed line: O(lines * changed_lines) on large files.
+/// Replacements are sorted; overlapping or out-of-bounds sets (which
+/// `compute_replacements` should not produce) keep the old semantics.
+fn apply_replacements<'a>(
+    lines: &[&'a str],
+    replacements: Vec<(usize, usize, Vec<String>)>,
+) -> Vec<std::borrow::Cow<'a, str>> {
+    let mut cursor = 0usize;
+    let well_formed = replacements.iter().all(|(start, old_len, _)| {
+        let ok = *start >= cursor && start + old_len <= lines.len();
+        cursor = start + old_len;
+        ok
+    });
+    if !well_formed {
+        let mut owned: Vec<std::borrow::Cow<'a, str>> = lines
+            .iter()
+            .map(|line| std::borrow::Cow::Borrowed(*line))
+            .collect();
+        for (start_idx, old_len, new_segment) in replacements.iter().rev() {
+            for _ in 0..*old_len {
+                if *start_idx < owned.len() {
+                    owned.remove(*start_idx);
+                }
+            }
+            for (offset, new_line) in new_segment.iter().enumerate() {
+                owned.insert(
+                    start_idx + offset,
+                    std::borrow::Cow::Owned(new_line.clone()),
+                );
             }
         }
-
-        for (offset, new_line) in new_segment.iter().enumerate() {
-            lines.insert(start_idx + offset, new_line.clone());
-        }
+        return owned;
     }
-
-    lines
+    let added: usize = replacements
+        .iter()
+        .map(|(_, _, segment)| segment.len())
+        .sum();
+    let removed: usize = replacements.iter().map(|(_, old_len, _)| *old_len).sum();
+    let mut result: Vec<std::borrow::Cow<'a, str>> =
+        Vec::with_capacity(lines.len() - removed + added);
+    let mut cursor = 0usize;
+    for (start, old_len, segment) in replacements {
+        result.extend(
+            lines[cursor..start]
+                .iter()
+                .map(|line| std::borrow::Cow::Borrowed(*line)),
+        );
+        result.extend(segment.into_iter().map(std::borrow::Cow::Owned));
+        cursor = start + old_len;
+    }
+    result.extend(
+        lines[cursor..]
+            .iter()
+            .map(|line| std::borrow::Cow::Borrowed(*line)),
+    );
+    result
 }
 
-fn seek_sequence(lines: &[String], pattern: &[String], start: usize, eof: bool) -> Option<usize> {
+fn seek_sequence(lines: &[&str], pattern: &[String], start: usize, eof: bool) -> Option<usize> {
     if pattern.is_empty() {
         return Some(start);
     }
@@ -682,13 +741,25 @@ fn seek_sequence(lines: &[String], pattern: &[String], start: usize, eof: bool) 
         start
     };
 
-    for i in search_start..=lines.len().saturating_sub(pattern.len()) {
-        if lines[i..i + pattern.len()] == *pattern {
+    // Anchor each pass on the first pattern line so windows that cannot
+    // match are rejected with one comparison instead of a full scan of
+    // the pattern at every offset.
+    let last_start = lines.len() - pattern.len();
+    for i in search_start..=last_start {
+        if lines[i] == pattern[0]
+            && lines[i..i + pattern.len()]
+                .iter()
+                .zip(pattern.iter())
+                .all(|(line, wanted)| *line == wanted.as_str())
+        {
             return Some(i);
         }
     }
 
-    for i in search_start..=lines.len().saturating_sub(pattern.len()) {
+    for i in search_start..=last_start {
+        if lines[i].trim_end() != pattern[0].trim_end() {
+            continue;
+        }
         let mut ok = true;
         for (p_idx, pat) in pattern.iter().enumerate() {
             if lines[i + p_idx].trim_end() != pat.trim_end() {
@@ -701,7 +772,10 @@ fn seek_sequence(lines: &[String], pattern: &[String], start: usize, eof: bool) 
         }
     }
 
-    for i in search_start..=lines.len().saturating_sub(pattern.len()) {
+    for i in search_start..=last_start {
+        if lines[i].trim() != pattern[0].trim() {
+            continue;
+        }
         let mut ok = true;
         for (p_idx, pat) in pattern.iter().enumerate() {
             if lines[i + p_idx].trim() != pat.trim() {
@@ -880,4 +954,34 @@ fn parse_apply_patch(input: &str) -> Result<Vec<PatchHunk>> {
     }
 
     Ok(hunks)
+}
+
+#[cfg(test)]
+mod replacement_tests {
+    use super::{apply_replacements, seek_sequence};
+
+    #[test]
+    fn apply_replacements_splices_sorted_segments() {
+        let lines = ["a", "b", "c", "d", "e"];
+        let result = apply_replacements(
+            &lines,
+            vec![
+                (1, 1, vec!["B1".to_string(), "B2".to_string()]),
+                (4, 1, vec![]),
+                (5, 0, vec!["f".to_string()]),
+            ],
+        );
+        let joined: Vec<&str> = result.iter().map(|line| line.as_ref()).collect();
+        assert_eq!(joined, ["a", "B1", "B2", "c", "d", "f"]);
+    }
+
+    #[test]
+    fn seek_sequence_anchored_passes_keep_fallback_order() {
+        let lines = ["fn a() {", "    let x = 1;", "}", "fn b() {"];
+        let pattern = vec!["let x = 1;".to_string()];
+        assert_eq!(seek_sequence(&lines, &pattern, 0, false), Some(1));
+        let exact = vec!["fn b() {".to_string()];
+        assert_eq!(seek_sequence(&lines, &exact, 0, false), Some(3));
+        assert_eq!(seek_sequence(&lines, &exact, 4, false), None);
+    }
 }

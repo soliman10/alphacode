@@ -359,7 +359,9 @@ fn format_gpt_id_from_segments(rest: &str) -> String {
 /// (Claude 4.5 Opus, GPT-5.2 Codex), generic title-cased prettification otherwise.
 fn header_model_display_name(model: &str, provider_name: &str) -> String {
     let raw = model.trim();
-    if let Some(name) = crate::alphacode_provider_metadata::internal_model_display_name(raw) {
+    if let Some(name) =
+        crate::alphacode_app_core::agent::free_pool_rotation::canonical_model_display_name(raw)
+    {
         return name.to_string();
     }
 
@@ -1596,7 +1598,10 @@ fn workspace_identity(app: &dyn TuiState, width: usize) -> Line<'static> {
         truncate_header_text(name.trim(), width.min(32))
     });
     let session = session.filter(|text| {
-        dir.is_none() || width.saturating_sub(text.width() + separator.width()) >= 16
+        // Keep enough space for a recognizable workspace suffix as well as
+        // the session label. At narrower widths, the project path is the
+        // more useful piece of identity to preserve.
+        dir.is_none() || width.saturating_sub(text.width() + separator.width()) >= 24
     });
     let mut spans = Vec::new();
     if let Some(dir) = dir {

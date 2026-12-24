@@ -18,10 +18,11 @@ import {
   type McpProbeResult,
 } from '../../services/bridge';
 import { useTranslation } from '../../i18n/useTranslation';
-import { cn } from '../../utils/helpers';
+import { cn, errorMessage } from '../../utils/helpers';
 import { extractParametersFromSchema } from '../tools/ToolsCatalogModal';
 import {
   commandLinePreview,
+  burpHttpDefaults,
   consentSummary,
   draftProblems,
   emptyEnvRow,
@@ -38,9 +39,12 @@ interface FormState {
   /** Server name being edited; empty while adding. */
   name: string;
   isNew: boolean;
+  transport: 'stdio' | 'http';
+  url: string;
   command: string;
   argsText: string;
   env: McpEnvRow[];
+  headers: McpEnvRow[];
   shared: boolean;
   enabled: boolean;
 }
@@ -48,6 +52,7 @@ interface FormState {
 type ProbeState =
   | { status: 'idle' }
   | { status: 'running' }
+  | { status: 'error'; message: string }
   | { status: 'done'; result: McpProbeResult };
 
 const PILL_LABELS: Record<string, { en: string; ar: string }> = {
@@ -116,17 +121,28 @@ export function ConnectorsHub() {
   // ── Row actions ──────────────────────────────────────────────────────────
 
   const runRowProbe = async (server: CapabilityMcpDescriptor) => {
+    if (rowProbe?.state.status === 'running') return;
     setRowProbe({ name: server.name, state: { status: 'running' } });
     const draft = toServerDraft({
       name: server.name,
+      transport: server.transport === 'http' || server.transport === 'streamable-http' ? 'http' : 'stdio',
+      url: server.url ?? '',
       command: server.command ?? '',
       argsText: joinArgs(server.args ?? []),
       env: envRowsFromKeys(server.env_keys),
+      headers: envRowsFromKeys(server.header_keys),
       shared: server.shared !== false,
       enabled: server.enabled !== false,
     });
-    const result = await bridge.probeMcpServer(server.name, draft);
-    setRowProbe({ name: server.name, state: { status: 'done', result } });
+    try {
+      const result = await bridge.probeMcpServer(server.name, draft);
+      setRowProbe({ name: server.name, state: { status: 'done', result } });
+    } catch (error) {
+      setRowProbe({
+        name: server.name,
+        state: { status: 'error', message: errorMessage(error, t('An unexpected error occurred.', 'حدث خطأ غير متوقع.')) },
+      });
+    }
   };
 
   const toggleEnabled = async (server: CapabilityMcpDescriptor) => {
@@ -138,7 +154,7 @@ export function ConnectorsHub() {
       if (res.ok) savedNotice(res.reloaded);
       else setNotice({ text: res.error || t('That change could not be saved.', 'تعذر حفظ هذا التغيير.'), error: true });
     } catch (error) {
-      setNotice({ text: String(error), error: true });
+      setNotice({ text: errorMessage(error, t('An unexpected error occurred.', 'حدث خطأ غير متوقع.')), error: true });
     } finally {
       setBusy(null);
       refresh();
@@ -158,7 +174,7 @@ export function ConnectorsHub() {
         setNotice({ text: res.error || t('That connector could not be removed.', 'تعذر حذف هذا الموصل.'), error: true });
       }
     } catch (error) {
-      setNotice({ text: String(error), error: true });
+      setNotice({ text: errorMessage(error, t('An unexpected error occurred.', 'حدث خطأ غير متوقع.')), error: true });
     } finally {
       setBusy(null);
       refresh();
@@ -171,9 +187,12 @@ export function ConnectorsHub() {
     setForm({
       name: server.name,
       isNew: false,
+      transport: server.transport === 'http' || server.transport === 'streamable-http' ? 'http' : 'stdio',
+      url: server.url ?? '',
       command: server.command ?? '',
       argsText: joinArgs(server.args ?? []),
       env: envRowsFromKeys(server.env_keys),
+      headers: envRowsFromKeys(server.header_keys),
       shared: server.shared !== false,
       enabled: server.enabled !== false,
     });
@@ -185,9 +204,12 @@ export function ConnectorsHub() {
     setForm({
       name: '',
       isNew: true,
+      transport: 'stdio',
+      url: '',
       command: '',
       argsText: '',
       env: [],
+      headers: [],
       shared: true,
       enabled: true,
     });
@@ -198,9 +220,12 @@ export function ConnectorsHub() {
   const formInput: McpServerFormInput | null = form
     ? {
         name: form.name,
+        transport: form.transport,
+        url: form.url,
         command: form.command,
         argsText: form.argsText,
         env: form.env,
+        headers: form.headers,
         shared: form.shared,
         enabled: form.enabled,
       }
@@ -209,10 +234,14 @@ export function ConnectorsHub() {
   const canSubmit = !!form && problems.length === 0 && busy === null;
 
   const runFormProbe = async () => {
-    if (!form || !formInput || problems.includes('command_required')) return;
+    if (!form || !formInput || probe.status === 'running' || problems.some(problem => ['command_required', 'url_required', 'url_invalid'].includes(problem))) return;
     setProbe({ status: 'running' });
-    const result = await bridge.probeMcpServer(form.name || 'draft', toServerDraft(formInput));
-    setProbe({ status: 'done', result });
+    try {
+      const result = await bridge.probeMcpServer(form.name || 'draft', toServerDraft(formInput));
+      setProbe({ status: 'done', result });
+    } catch (error) {
+      setProbe({ status: 'error', message: errorMessage(error, t('An unexpected error occurred.', 'حدث خطأ غير متوقع.')) });
+    }
   };
 
   const doSave = async () => {
@@ -229,7 +258,7 @@ export function ConnectorsHub() {
         setNotice({ text: res.error || t('That connector could not be saved.', 'تعذر حفظ هذا الموصل.'), error: true });
       }
     } catch (error) {
-      setNotice({ text: String(error), error: true });
+      setNotice({ text: errorMessage(error, t('An unexpected error occurred.', 'حدث خطأ غير متوقع.')), error: true });
     } finally {
       setBusy(null);
       refresh();
@@ -248,7 +277,7 @@ export function ConnectorsHub() {
         setNotice({ text: res.error || t('That copy could not be installed.', 'تعذر تثبيت هذه النسخة.'), error: true });
       }
     } catch (error) {
-      setNotice({ text: String(error), error: true });
+      setNotice({ text: errorMessage(error, t('An unexpected error occurred.', 'حدث خطأ غير متوقع.')), error: true });
     } finally {
       setBusy(null);
       refresh();
@@ -261,9 +290,17 @@ export function ConnectorsHub() {
     if (state.status === 'idle') return null;
     if (state.status === 'running') {
       return (
-        <p className="flex items-center gap-2 text-xs text-[var(--ac-text-muted)]">
+        <p role="status" aria-live="polite" className="flex items-center gap-2 text-xs text-[var(--ac-text-muted)]">
           <Loader2 size={13} className="animate-spin" />
           {t('Starting the server and asking for its tools…', 'جارٍ تشغيل الخادم وطلب أدواته…')}
+        </p>
+      );
+    }
+    if (state.status === 'error') {
+      return (
+        <p role="alert" className="flex items-start gap-2 text-xs text-[var(--ac-danger)]">
+          <AlertCircle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
+          <span>{t('The connector test could not finish.', 'تعذر إكمال اختبار الموصل.')}{state.message ? ` ${state.message}` : ''}</span>
         </p>
       );
     }
@@ -271,7 +308,7 @@ export function ConnectorsHub() {
     if (result.ok) {
       return (
         <div className="space-y-1.5">
-          <p className="flex items-center gap-1.5 text-xs font-medium text-[var(--ac-success)]">
+          <p role="status" aria-live="polite" className="flex items-center gap-1.5 text-xs font-medium text-[var(--ac-success)]">
             <CheckCircle2 size={13} />
             {t(
               `It works — ${result.tools.length} tool${result.tools.length === 1 ? '' : 's'} found:`,
@@ -370,6 +407,9 @@ export function ConnectorsHub() {
 
       {notice && (
         <p
+          role={notice.error ? 'alert' : 'status'}
+          aria-live={notice.error ? 'assertive' : 'polite'}
+          aria-atomic="true"
           className={cn(
             'flex items-start gap-2 rounded-xl border px-3 py-2 text-xs',
             notice.error
@@ -480,11 +520,14 @@ export function ConnectorsHub() {
                     <>
                       <button
                         type="button"
-                        disabled={rowProbe?.name === server.name && rowProbe.state.status === 'running'}
+                        disabled={rowProbe?.state.status === 'running'}
+                        aria-busy={rowProbe?.name === server.name && rowProbe.state.status === 'running'}
                         onClick={() => void runRowProbe(server)}
                         className="rounded-lg border border-[var(--ac-border)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] disabled:opacity-50 cursor-pointer"
                       >
-                        {t('Test', 'اختبار')}
+                        {rowProbe?.name === server.name && rowProbe.state.status === 'running'
+                          ? t('Testing…', 'جارٍ الاختبار…')
+                          : t('Test', 'اختبار')}
                       </button>
                       <button
                         type="button"
@@ -599,7 +642,7 @@ export function ConnectorsHub() {
           {t(`Add “${form.name.trim()}”?`, `إضافة «${form.name.trim()}»؟`)}
         </h4>
         <p className="text-xs text-[var(--ac-text-muted)]">
-          {t('This will run the following command:', 'سيؤدي هذا إلى تشغيل الأمر التالي:')}
+          {form.transport === 'http' ? t('This will connect to the endpoint:', 'سيتم الاتصال بعنوان الخادم:') : t('This will run the following command:', 'سيؤدي هذا إلى تشغيل الأمر التالي:')}
         </p>
         <p className="rounded-lg bg-[var(--ac-bg-canvas)] px-3 py-2 font-mono text-xs text-[var(--ac-text)] break-all">
           {summary.commandLine}
@@ -610,10 +653,15 @@ export function ConnectorsHub() {
             <span className="font-mono">{summary.envKeys.join(', ')}</span>
           </p>
         )}
+        {summary.headerKeys.length > 0 && <p className="text-xs text-[var(--ac-text-muted)]">{t('HTTP headers:', 'ترويسات HTTP:')} <span className="font-mono">{summary.headerKeys.join(', ')}</span></p>}
         <p className="text-xs text-[var(--ac-text-muted)]">
           {t(
-            'This runs a program on your computer with your permissions, whenever AlphaCode starts or the connector is used.',
-            'يؤدي هذا إلى تشغيل برنامج على جهازك بصلاحياتك، كلما بدأ AlphaCode أو استُخدم الموصل.',
+            form.transport === 'http'
+              ? 'AlphaCode will send MCP requests to this endpoint using the headers shown above.'
+              : 'This runs a program on your computer with your permissions, whenever AlphaCode starts or the connector is used.',
+            form.transport === 'http'
+              ? 'سيرسل AlphaCode طلبات MCP إلى هذا العنوان باستخدام الترويسات الموضحة أعلاه.'
+              : 'يؤدي هذا إلى تشغيل برنامج على جهازك بصلاحياتك، كلما بدأ AlphaCode أو استُخدم الموصل.',
           )}
         </p>
         <div className="flex gap-2">
@@ -624,7 +672,7 @@ export function ConnectorsHub() {
             className="rounded-lg border border-[var(--ac-border-glow)] bg-[var(--ac-gold-soft)] px-3 py-2 text-xs font-semibold text-[var(--ac-gold)] disabled:opacity-50 cursor-pointer"
           >
             {busy === 'save' && <Loader2 size={13} className="animate-spin" />}
-            {t('Run & add', 'تشغيل وإضافة')}
+            {form.transport === 'http' ? t('Connect & add', 'اتصال وإضافة') : t('Run & add', 'تشغيل وإضافة')}
           </button>
           <button
             type="button"
@@ -698,6 +746,9 @@ export function ConnectorsHub() {
     const hasLiteralSecret = form.env.some(
       row => row.mode === 'literal' && row.value.trim() !== '',
     );
+    const hasLiteralHeaderSecret = form.headers.some(
+      row => row.mode === 'literal' && row.value.trim() !== '' && !row.value.includes('${'),
+    );
     const problemText = (problem: string) => {
       switch (problem) {
         case 'name_required':
@@ -706,12 +757,18 @@ export function ConnectorsHub() {
           return t('Names can’t contain spaces or double underscores (__).', 'لا يمكن أن تحتوي الأسماء على مسافات أو شرطات سفلية مزدوجة (__).');
         case 'command_required':
           return t('Enter the command that starts the server.', 'أدخل الأمر الذي يشغّل الخادم.');
+        case 'url_required':
+          return t('Enter the HTTP MCP endpoint URL.', 'أدخل عنوان MCP عبر HTTP.');
+        case 'url_invalid':
+          return t('Use a valid HTTP or HTTPS URL without embedded credentials.', 'استخدم عنوان HTTP أو HTTPS صالحاً دون بيانات اعتماد مضمنة.');
         case 'env_empty_key':
           return t('Every environment row needs a variable name.', 'كل صف بيئة يحتاج إلى اسم متغير.');
         case 'env_duplicate_key':
           return t('Environment variable names must be unique.', 'يجب أن تكون أسماء متغيرات البيئة فريدة.');
         case 'env_bad_reference_name':
           return t('A shell-variable reference must be a valid variable name.', 'يجب أن تكون إحالة متغير الصدفة اسم متغير صالحاً.');
+        case 'header_invalid_name':
+          return t('Use a valid HTTP header name.', 'استخدم اسم ترويسة HTTP صالحاً.');
         default:
           return problem;
       }
@@ -751,6 +808,21 @@ export function ConnectorsHub() {
           </div>
         )}
         <div>
+          <label className={labelClass} htmlFor="connector-transport">{t('Transport', 'النقل')}</label>
+          <select id="connector-transport" className={inputClass} style={{ borderColor: 'var(--ac-border)' }} value={form.transport} onChange={e => setForm({ ...form, transport: e.target.value as FormState['transport'] })}>
+            <option value="stdio">Local command (stdio)</option>
+            <option value="http">Remote endpoint (Streamable HTTP)</option>
+          </select>
+        </div>
+        {form.transport === 'http' ? (
+          <div>
+            <label className={labelClass} htmlFor="connector-url">{t('Endpoint URL', 'عنوان الخادم')}</label>
+            <input id="connector-url" className={inputClass} style={{ borderColor: 'var(--ac-border)' }} value={form.url} onChange={e => setForm({ ...form, url: e.target.value })} placeholder="http://127.0.0.1:9877/mcp" dir="ltr" />
+            <p className="mt-1 text-[11px] text-[var(--ac-text-dim)]">{t('For Burp Suite Professional, create an MCP agent in the Agents tab, then use its address and token. Burp listens on this computer only, so AlphaCode must run on the same machine.', 'في Burp Suite Professional، أنشئ وكيلاً لـ MCP في تبويب Agents ثم استخدم العنوان والرمز اللذين يقدمهما. يستمع Burp على هذا الكمبيوتر فقط، لذا يجب تشغيل AlphaCode على الجهاز نفسه.')}{' '}<a href="https://portswigger.net/burp/documentation/desktop/tools/burp-mcp" target="_blank" rel="noreferrer" className="underline underline-offset-2">{t('Burp setup guide', 'دليل إعداد Burp')}</a></p>
+            <button type="button" onClick={() => setForm({ ...form, ...burpHttpDefaults(form) })} className="mt-2 rounded-md border border-[var(--ac-border)] px-2 py-1 text-[11px] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] cursor-pointer">{t('Fill Burp defaults', 'ملء إعدادات Burp')}</button>
+          </div>
+        ) : <>
+        <div>
           <label className={labelClass} htmlFor="connector-command">
             {t('Command', 'الأمر')}
           </label>
@@ -784,13 +856,15 @@ export function ConnectorsHub() {
           )}
           <p className="mt-1 text-[11px] text-[var(--ac-text-dim)]">
             {t(
-              'Only command-based (stdio) servers can run today.',
-              'يمكن تشغيل الخوادم المعتمدة على الأوامر (stdio) فقط حالياً.',
-            )}
+              'Caido users can add its locally built stdio binary here; see Caido’s MCP setup guide.',
+              'يمكن لمستخدمي Caido إضافة ملف stdio المحلي المبني هنا؛ راجع دليل إعداد MCP في Caido.',
+            )}{' '}
+            <a href="https://docs.caido.io/app/tutorials/mcp" target="_blank" rel="noreferrer" className="underline underline-offset-2">Caido</a>
           </p>
         </div>
+        </>}
 
-        <div>
+        {form.transport === 'stdio' ? <div>
           <span className={labelClass}>{t('Environment variables', 'متغيرات البيئة')}</span>
           <div className="space-y-2">
             {form.env.map((row, index) => (
@@ -868,7 +942,26 @@ export function ConnectorsHub() {
               </p>
             )}
           </div>
-        </div>
+        </div> : <div>
+          <span className={labelClass}>{t('HTTP headers', 'ترويسات HTTP')}</span>
+          <div className="space-y-2">
+            {form.headers.map((row, index) => (
+              <div key={index} className="flex flex-wrap items-center gap-2">
+                <input className={cn(inputClass, 'w-44 font-mono')} style={{ borderColor: 'var(--ac-border)' }} value={row.key} onChange={e => { const headers = [...form.headers]; headers[index] = { ...row, key: e.target.value }; setForm({ ...form, headers }); }} placeholder="Authorization" aria-label={t('Header name', 'اسم الترويسة')} dir="ltr" />
+                <select className={cn(inputClass, 'w-40')} style={{ borderColor: 'var(--ac-border)' }} value={row.mode} onChange={e => { const headers = [...form.headers]; headers[index] = { ...row, mode: e.target.value as McpEnvRow['mode'] }; setForm({ ...form, headers }); }} aria-label={t('Header value source', 'مصدر قيمة الترويسة')}>
+                  {!form.isNew && <option value="keep">{t('Keep stored value', 'الاحتفاظ بالقيمة المخزنة')}</option>}
+                  <option value="literal">{t('Secret value', 'قيمة سرية')}</option>
+                  <option value="reference">{t('Shell variable', 'متغير صدفة')}</option>
+                </select>
+                {row.mode === 'keep' ? <span className="text-xs text-[var(--ac-text-dim)]">••••••••</span> : <input className={cn(inputClass, 'w-48 font-mono')} style={{ borderColor: 'var(--ac-border)' }} type={row.mode === 'literal' ? 'password' : 'text'} value={row.value} onChange={e => { const headers = [...form.headers]; headers[index] = { ...row, value: e.target.value }; setForm({ ...form, headers }); }} placeholder={row.mode === 'reference' ? 'BURP_MCP_TOKEN' : 'Bearer …'} dir="ltr" aria-label={t('Header value', 'قيمة الترويسة')} />}
+                <button type="button" onClick={() => setForm({ ...form, headers: form.headers.filter((_, i) => i !== index) })} aria-label={t('Remove header', 'حذف الترويسة')} className="text-[var(--ac-text-muted)] hover:text-[var(--ac-danger)] cursor-pointer"><Trash2 size={13} /></button>
+              </div>
+            ))}
+            <button type="button" onClick={() => setForm({ ...form, headers: [...form.headers, emptyEnvRow()] })} className="flex items-center gap-1 text-[11px] font-semibold text-[var(--ac-gold)] cursor-pointer"><Plus size={12} />{t('Add header', 'إضافة ترويسة')}</button>
+            <p className="text-[11px] text-[var(--ac-text-dim)]">{t('For Burp, set Authorization to Bearer ${BURP_MCP_TOKEN} and export BURP_MCP_TOKEN before starting AlphaCode. If it is already open without the variable, restart AlphaCode after setting it.', 'لـ Burp، اضبط Authorization على Bearer ${BURP_MCP_TOKEN} وصدّر BURP_MCP_TOKEN قبل تشغيل AlphaCode. إذا كان التطبيق مفتوحاً من دون المتغير، فأعد تشغيل AlphaCode بعد ضبطه.')}</p>
+            {hasLiteralHeaderSecret && <p className="text-[11px] text-[var(--ac-gold)]">{t('This literal header value will be stored in ~/.alphacode/mcp.json. Use a ${VARIABLE} reference to keep the secret out of the file.', 'ستُخزّن قيمة الترويسة هذه في ~/.alphacode/mcp.json. استخدم إحالة ${VARIABLE} لإبقاء السر خارج الملف.')}</p>}
+          </div>
+        </div>}
 
         <div className="flex flex-wrap gap-4">
           <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--ac-text)]">
@@ -905,7 +998,7 @@ export function ConnectorsHub() {
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
-            disabled={!form.command.trim() || probe.status === 'running'}
+            disabled={!formInput || problems.some(problem => ['command_required', 'url_required', 'url_invalid', 'env_empty_key', 'env_duplicate_key', 'env_bad_reference_name', 'header_invalid_name'].includes(problem)) || probe.status === 'running'}
             onClick={() => void runFormProbe()}
             className="rounded-lg border border-[var(--ac-border)] px-3 py-2 text-xs font-semibold text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] disabled:opacity-50 cursor-pointer"
           >

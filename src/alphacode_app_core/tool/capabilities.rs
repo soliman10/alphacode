@@ -61,6 +61,8 @@ pub(crate) fn family(name: &str) -> &'static str {
         | "ctf_web_recon"
         | "httpflow"
         | "http"
+        | "probe"
+        | "oob"
         | "jwt"
         | "subfinder"
         | "dnsx"
@@ -153,6 +155,10 @@ pub(crate) fn matches_query(name: &str, description: &str, query: &str) -> bool 
             "raw http request smuggling duplicate headers host header override chunked transfer encoding desync timing"
         }
         "jwt" => "json web token inspect decode",
+        "probe" => {
+            "typed native probes decoy honeypot cors cookie flags host header security headers clickjacking graphql introspection subdomain takeover storage listing candidate verdict"
+        }
+        "oob" => "out of band callback listener blind ssrf xxe command injection",
         "cad_inspect" => {
             "cad bim dxf ifc stl obj svg drawing model inspect layers storeys floor plan"
         }
@@ -296,6 +302,25 @@ pub(crate) fn brief(names: &[String], advertised: &[ToolDefinition], compact: bo
     for (name, hint) in [
         ("alphagrep", "code search, symbols, outlines and traces"),
         ("read", "inspect text, images and PDFs on disk"),
+        (
+            "tool_help",
+            "list, search, enable and inspect all live tools",
+        ),
+        (
+            "skill_manage",
+            "discover, search and load skills and reference playbooks",
+        ),
+        // `swarm` sits high in this list on purpose. The list is budget
+        // truncated and `swarm` is disclosure tier `Extended`, so its schema is
+        // never advertised by default - a hint past the cut is the *only* way
+        // the model learns delegation exists. Ordered 15th it was dropped for
+        // ordinary tasks, and a parallelizable session was worked serially
+        // because the tool was never mentioned. An agent that does not know it
+        // can delegate cannot decide to.
+        (
+            "swarm",
+            "delegate independent work to subagents in parallel",
+        ),
         ("webfetch", "retrieve and inspect a specific web page"),
         (
             "browser",
@@ -322,19 +347,7 @@ pub(crate) fn brief(names: &[String], advertised: &[ToolDefinition], compact: bo
             "offline authorization matrix and control checks",
         ),
         ("jwt", "inspect, decode and tamper JSON Web Tokens"),
-        (
-            "skill_manage",
-            "discover, search and load skills and reference playbooks",
-        ),
-        (
-            "swarm",
-            "delegate independent work to subagents and share findings",
-        ),
         ("memory", "persistent memory search, read and write"),
-        (
-            "tool_help",
-            "list, search, enable and inspect all live tools",
-        ),
     ] {
         if !described.contains(name) && deferred.contains(&name) {
             let line = format!("- {name}: {hint}\n");
@@ -483,6 +496,49 @@ mod tests {
         assert!(prompt.contains("browser: interactive pages"));
         assert!(prompt.contains("tool_help with action=enable"));
         assert!(!prompt.contains("webfetch"));
+    }
+
+    /// `swarm` is `Extended` tier, so its schema is never advertised by
+    /// default. The capability brief is the only place a session learns that
+    /// delegation exists, and that brief is budget-truncated. A regression
+    /// here silently forces parallelizable work onto a single agent, which is
+    /// exactly what happened before this test existed.
+    #[test]
+    fn delegation_stays_visible_under_the_compact_brief_budget() {
+        let names: Vec<String> = [
+            "read",
+            "write",
+            "bash",
+            "swarm",
+            "tool_help",
+            "browser",
+            "scrapling",
+            "httpflow",
+            "http",
+            "bg",
+            "batch",
+            "investigation",
+            "hunt_reasoning",
+            "authorization_review",
+            "jwt",
+            "memory",
+            "gmail",
+            "cad_inspect",
+            "ghidra",
+            "sqlmap",
+            "nmap",
+            "plan",
+            "schedule",
+            "desktop",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let prompt = brief(&names, &[], true);
+        assert!(
+            prompt.contains("- swarm:"),
+            "swarm must survive compact budget truncation: {prompt}"
+        );
     }
 
     #[test]

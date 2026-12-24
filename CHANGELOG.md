@@ -4,6 +4,119 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.51]
+
+### Added
+
+- Added a session-isolated out-of-band callback listener and operator handoff for scope requests and finding decisions, plus coverage planning, reassessment queues, and ledger-based submission reports.
+- Added hunt workflow recovery for blocked leads, investigation evidence, browser fetch, and swarm/todo operations.
+- Added the native `probe` tool: bounded, non-destructive typed probes (decoy scan, CORS, cookie flags, host header, security headers, GraphQL introspection, takeover fingerprint, storage listing) wired through the registry, disclosure tiers, capability manifest, scope gate, evidence recording, and hunt strategy; a probe hit is a candidate for `classify_control`, never a finding.
+- Added hunt-mode hardening policy H1–H6 in the command-risk gate: pipe-to-shell denied outright; third-party download-to-file, clone, package install, key access, and target-supplied artifact execution held for substantive justification, with rule ids in the reason.
+- Added an adaptive strategy engine: the coverage matrix grows to 127 classes from 103 (host header, webhook forgery, refresh-token abuse, LLM prompt-injection and output-handling, MCP tool poisoning, cloud IAM/Kubernetes/container exposure, mobile exported components, and more), with gap-seeded leads, depth/rotate directives, and strategy directives carried in investigation responses.
+- Added bundled surface references for AI/chat, cloud/container, CMS, webhook, decoy-defense, CVE/EOL, engagement-contract, internal-AD, mobile, patch-diff, and reverse-engineering surfaces.
+- Added the `X-Pplx-Integration: alphacode` header to Perplexity requests. (Contributed by @qirh in #210.)
+
+### Improved
+
+- Improved engagement scope containment and grant protection, network exchange accounting, duplicate mutation visibility, and hunt coverage reporting.
+- Improved panic recovery and crash diagnostics, session schema compatibility, background worker resilience, secret redaction, and compaction state preservation.
+- Improved browser and web response extraction, HTTP challenge handling, streamed tool output bounds, GUI streaming updates, and swarm task ownership checks.
+- Improved provider streaming: compaction trigger ordering, stall budgets, parser flood caps, and tool-call ordering.
+- Improved performance: history copy chain, engagement scans, startup, and `/model` and `/sessions` lag.
+- Improved automatic compaction: the automatic free route, unknown-context models, and session-history warnings now use a 100k-token working set.
+- Improved GUI and TUI work: context-usage wording and limit detection, prompt-size budget bar, generation rate excluding tool time, `Ctrl+Enter` slash routing, workspace switching state, command history bounds, and Windows path handling.
+- Improved the desktop GUI composer: removed the model picker and reasoning-effort controls from chat (model and effort stay under Settings → Models); welcome and error states now open Settings instead of the removed picker, and the Stop button shows a Stopping… state.
+
+### Fixed
+
+- Fixed multiple hunt runtime dead ends, scope self-authorization paths, incomplete operator decision states, and missing evidence/reassessment handoffs.
+- Fixed readable-content fallbacks that could expose script-heavy HTML, challenge detection on non-HTML content, token accounting for history-only reasoning, and capped streamed error results.
+- Fixed `classify_control` candidate → Supported always erroring (illegal transition, error swallowed), which kept depth mode from firing from candidates; added the dedicated `mark_supported` gate and surfaced `supported_marked` in the response.
+- Fixed measurement regressions: findings provenance sweep, scope vs. intent handling, and plateau rotation.
+- Fixed `provider-doctor --tier catalog|full` refusing keyless local OpenAI-compatible endpoints (LM Studio, Ollama, or a localhost `ALPHACODE_OPENAI_COMPAT_API_BASE`) with "no API key found"; it now probes them without an `Authorization` header and still requires a key for keyed providers. (Contributed by @raullenchai in #209.)
+- Fixed remote `/info`, `/context`, `/cache stats`, `/doctor`, `/support`, header, status, and picker displays so internal routing aliases and AlphaCloud pool members present as `AlphaCloud`; `/info` and support diagnostics report the running tagged build version and commit.
+- Fixed structured investigation replanning so an active `Investigating` lead keeps its status and reports the actual state, and preserved partial stdout/stderr captured before an input-shell timeout.
+- Fixed browser text extraction to honor the raised content ceiling while keeping HTML extraction at its existing limit.
+- Fixed Windows TUI mouse capture requesting urxvt (1015) reports that ConPTY cannot decode and that leaked escape text into the composer; SGR (1006) reporting is used and stale 1015 mode is still cleared on entry and exit.
+- Fixed MCP stdio subprocesses inheriting provider and application credentials from the parent environment; explicit server `env` entries still apply, and platform, proxy and certificate variables stay inherited.
+- Fixed settings mutations rewriting a malformed or unreadable `config.toml` with defaults; `Config::mutate_config` now loads strictly and leaves the damaged file untouched while still creating a missing config.
+- Fixed the desktop GUI turn never settling after a reply or Stop: terminal `Done`/`Interrupted` events were swallowed before the owned-chat loop could finish, leaving the Working timer and busy state stuck; cancellation now reports progress immediately.
+- Fixed compaction accepting empty or refusal-shaped summaries (including content-filter stop reasons), which could replace original context with a refusal; rejected results no longer advance coverage.
+- Removed the unused deduplication module.
+
+### Validation
+
+- Validation results are recorded in the release job summary and GitHub Actions checks for the tagged revision.
+
+## [1.1.50]
+
+### Added
+
+- Added uncensored.com image generation through the provider catalog and the existing image generation tool.
+- Added context working-set projection, reuse of duplicate tool results, canonical tool ordering, and compact tool results to reduce repeated prompt and history work.
+- Added accessible GUI chat archive and quick-open flows, improved slash-command ranking, and broader keyboard and focus handling.
+- Added bug-bounty claim checks and evidence accounting, live findings mirroring, observed-surface skill routing, and new hardware and mobile CTF skills.
+- Added read-path, MCP protocol, desktop backend, transcript search, onboarding, model-selection, and responsive session-picker regression coverage.
+
+### Improved
+
+- Reduced core hot-path work in receipt lookup, provider history preparation, skill search, batch progress publication, and engagement state loading. Added bounded request preparation, context budgets, schema caching, provider-message reuse, and finite GUI and HTTP waits.
+- Improved agent continuation and termination decisions with shared continuation limits, progress-aware retries, and evidence-backed completion. Investigation prompts now route skills from observed application behavior and preserve live findings and proof provenance.
+- Improved browser and HTTP response handling, tool input and output limits, todo progress, compaction, secret redaction, and security proof records.
+- Improved GUI workspace and file operations, chat lifecycle and archive state, composer behavior, dialogs, connectors, tool catalog, workflow and recon panels, and attachment handling.
+- Improved TUI model browsing and selection, onboarding, session filtering and rendering, composer guidance, transcript search, and responsive layouts.
+- Updated resvg to 0.49, tokio-tungstenite to 0.30, similar to 3, windows-sys to 0.61, and the grouped Cargo patch and minor dependencies.
+
+### Fixed
+
+- Fixed repeated processing and unbounded waits in core, GUI, and HTTP paths, and corrected process-presence checks to use process identity.
+- Fixed investigation false completion and weak evidence handling; completion now accounts for open leads and untested coverage, and unproven flags are marked as unproven.
+- Fixed MCP connection and protocol handling, read tool behavior, desktop backend support, and provider image-generation routing.
+- Fixed GUI chat and workspace state recovery, archive and quick-open accessibility, composer interactions, and stale or partial tool and workflow state.
+- Fixed TUI model selection, onboarding, session-picker sizing, transcript search, and composer rendering regressions.
+- Fixed todo writes that omitted `completion_confidence` on open items; completed items still require an evidence-backed score, with a precise corrective error when it is missing.
+- Fixed HTTPFlow `import_cookies` so an empty capture can initialize an actor without triggering a misleading missing-input error; supplied cookie pairs remain validated.
+- Fixed prompt-cache byte accounting for OpenAI reasoning and compaction blocks, and reserved space for every hunt reference name in reduced prompt budgets.
+- Stabilized queue-pressure and scratch-cleanup regressions across Windows and Unix, and aligned picker and onboarding regressions with the intended hidden-alias and terminal-rendering behavior.
+- Preserved all in-flight local GUI, TUI, MCP, dictation, desktop, file-operation, and test changes in this release.
+## [1.1.49]
+
+### Added
+
+- AlphaCloud provides a free, no-key default route, with automatic fallback across confirmed free models and support for image-capable routes.
+- Desktop control tools inspect and operate supported applications with permission checks, safer action handling, and an MCP desktop interface.
+- Dictation is available in the TUI and GUI, with platform speech recognition and configurable command integration.
+- The GUI adds an artifact shelf, virtualized tool catalog, tool call cards, workspace file operations, and clearer workflow and recon views.
+- Security investigations add adaptive hunt orchestration, tool effect tracking, access bypass mutation families, and exposure analysis.
+- Agent capability awareness exposes route and tool constraints to turn planning and execution.
+- The source hygiene check detects corrupted UTF-8 text and unsafe HTML sinks in the desktop frontend.
+
+### Improved
+
+- GUI workspace switching, chat resume, file browsing, terminal and diff panes, tool catalog search, and workflow state preserve context and recover more cleanly from partial or failed requests.
+- GUI dialogs and panels improve keyboard focus recovery, responsive layout, accessibility, scrolling, and stream-follow behavior.
+- TUI session picking, model selection, onboarding, update status, input hints, and error feedback provide clearer state and recovery paths.
+- Streaming buffers and incremental Markdown rendering reduce repeated processing while keeping partial output coherent through edits and retries.
+- Provider catalogs, reasoning controls, OpenRouter direct routes, free model pool rotation, and route health checks handle route-specific capabilities and failures more consistently. Reasoning defaults to the strongest supported model level and clamps to each route's advertised capabilities.
+- AlphaCloud now uses the pinned stable route, while free-route selection rotates around unhealthy or failed identities.
+- Background task status, session watchdogs, compaction, memory retrieval, and usage accounting preserve more context and diagnostics through long or interrupted runs. Long context and provider message caching handle larger conversations more carefully.
+- Todo plans track completion confidence and history, retain partial plans, and require evidence-backed completion scores.
+- Tool argument coercion, schema preflight, shell execution, HTTP flows, browser transfers, and patch handling cover more malformed inputs and failure paths. Recon tools share safer bounded input and output handling.
+- Alphagrep improves bounded file traversal, filtering, parallel scanning, and result rendering for large or irregular repositories.
+
+### Fixed
+
+- GUI workspace and session operations keep the selected folder, active chat, and backend aligned when resuming or switching chats.
+- Provider retries, stream events, free-route selection, and model catalog refresh recover more reliably after transport and service failures.
+- Tool preflight and normalization handle provider-produced strings, aliases, nullable fields, and partial todo plans without losing valid work.
+- Background tasks persist failed exit details and clean up failed status writes; session recovery retains useful state after interruptions.
+- Desktop actions validate targets and permissions before execution, and tool output handling preserves images and structured results.
+- GUI chat and workspace state remain aligned during switches, reloads, and recovery, and upload, transcript, and tool-result handling preserve more content.
+- Browser media transfer and streamed tool result handling preserve content across tool and provider boundaries.
+- Incremental TUI transcript caches keep prompt anchored images and message boundaries aligned after appends and edits.
+- Desktop admission recognizes ordinary app launch requests, and desktop tool schemas fit provider prompt limits while retaining mode and confirmation guidance.
+- Browser navigation accepts the empty `about:blank` page, and recon list inputs require existing files before launch.
+
 ## [1.1.48]
 
 ### Improved
@@ -527,7 +640,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - Restore matching picker entries after backspacing from an empty result.
-- Allow explicit selection of GraphRouter Automatic in remote sessions
+- Allow explicit selection of AlphaCloud Automatic in remote sessions
   without prompting for credentials on the free route.
 - Preserve shell command substitutions in risk-gate tokenization and evaluate
   literal-directory targets without losing unresolved-path safeguards.

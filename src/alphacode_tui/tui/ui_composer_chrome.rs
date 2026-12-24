@@ -13,9 +13,9 @@ fn primary_action(mode: ComposerMode, new_session: bool, processing: bool) -> &'
     } else if new_session {
         "new chat"
     } else if processing {
-        // Mid-turn prompts interleave into the running turn now that queue
-        // mode is gone.
-        "send now"
+        // Mid-turn prompts are added as guidance to the active turn. Calling
+        // this "send now" suggests a separate turn starts immediately.
+        "add guidance"
     } else {
         "send"
     }
@@ -34,21 +34,23 @@ pub(super) enum Guidance {
 type Action = (&'static str, &'static str);
 
 struct Actions {
-    items: [Action; 7],
+    items: [Action; 8],
     len: usize,
 }
 
 impl Actions {
     fn new() -> Self {
         Self {
-            items: [("", ""); 7],
+            items: [("", ""); 8],
             len: 0,
         }
     }
 
     fn add(&mut self, action: Action) {
-        self.items[self.len] = action;
-        self.len += 1;
+        if let Some(slot) = self.items.get_mut(self.len) {
+            *slot = action;
+            self.len += 1;
+        }
     }
 
     fn extend(&mut self, actions: &[Action]) {
@@ -85,12 +87,23 @@ fn actions(guidance: Guidance, app: &dyn TuiState) -> Actions {
         } => {
             let processing = app.is_processing();
             let empty = app.input().is_empty();
-            if !empty {
-                let primary = primary_action(mode, app.next_prompt_new_session_armed(), processing);
-                actions.add(("Enter", primary));
-            }
+            let routes_to_new_session = app.next_prompt_new_session_armed()
+                && mode == ComposerMode::Chat
+                && !app.input().trim_start().starts_with('/');
+            let primary = primary_action(mode, routes_to_new_session, processing);
+            actions.add(("Enter", primary));
             if processing {
                 actions.add(("Esc", "stop"));
+                if !empty {
+                    actions.add((
+                        "Ctrl+Enter",
+                        if routes_to_new_session {
+                            "new chat"
+                        } else {
+                            "send now"
+                        },
+                    ));
+                }
             }
             if empty {
                 actions.extend(&[
@@ -106,7 +119,7 @@ fn actions(guidance: Guidance, app: &dyn TuiState) -> Actions {
                 }
                 actions.extend(&[
                     ("F1", "help"),
-                    ("Alt+Enter", "newline"),
+                    ("Shift/Alt+Enter", "newline"),
                     ("Ctrl+R", "history"),
                     ("Ctrl+F", "find"),
                 ]);
@@ -214,7 +227,7 @@ pub(super) fn draw_footer(
     };
     let position_width = position.width();
     // Reserve the actual primary shortcut plus the gutter. A fixed reserve
-    // could hide "Enter send now" behind line/column metadata on narrow frames.
+    // could hide the primary action behind line/column metadata on narrow frames.
     let actions = actions(guidance, app);
     let actions = actions.as_slice();
     let primary_width = actions
@@ -222,8 +235,9 @@ pub(super) fn draw_footer(
         .map(|(key, label)| key.width() + label.width() + 1)
         .unwrap_or(0);
     let stop_width = usize::from(actions.get(1) == Some(&("Esc", "stop"))) * " · Esc stop".width();
+    // Account for the leading inset as well as the gap before the position.
     let show_position =
-        !position.is_empty() && width >= position_width + primary_width + stop_width + 2;
+        !position.is_empty() && width >= 1 + primary_width + stop_width + 2 + position_width;
     let left_width = if show_position {
         width - position_width - 2
     } else {
@@ -261,7 +275,10 @@ mod tests {
     #[test]
     fn composer_action_labels_follow_enter_routing_priority() {
         assert_eq!(primary_action(ComposerMode::Chat, false, false), "send");
-        assert_eq!(primary_action(ComposerMode::Chat, false, true), "send now");
+        assert_eq!(
+            primary_action(ComposerMode::Chat, false, true),
+            "add guidance"
+        );
         assert_eq!(primary_action(ComposerMode::Chat, true, true), "new chat");
         assert_eq!(
             primary_action(ComposerMode::SlashCommand, true, true),
@@ -272,7 +289,11 @@ mod tests {
 
     #[test]
     fn composer_actions_fit_every_width_without_partial_shortcuts() {
-        let actions = [("Enter", "send"), ("Alt+Enter", "newline"), ("F1", "help")];
+        let actions = [
+            ("Enter", "send"),
+            ("Shift/Alt+Enter", "newline"),
+            ("F1", "help"),
+        ];
         for width in 0..200 {
             let line = action_line(&actions, width);
             assert!(line.width() <= width);
@@ -284,24 +305,26 @@ mod tests {
 
     #[test]
     fn narrow_footer_does_not_promote_secondary_actions_over_primary() {
-        let actions = [("Enter", "send now"), ("F1", "help"), ("/", "commands")];
+        let actions = [("Enter", "add guidance"), ("F1", "help"), ("/", "commands")];
         assert_eq!(action_line(&actions, 4).width(), 1);
-        let line = action_line(&actions, 10);
+        let line = action_line(&actions, 15);
         assert_eq!(
             line.spans
                 .iter()
                 .map(|span| span.content.as_ref())
                 .collect::<String>(),
-            "↵ send now"
+            "↵ add guidance"
         );
         let line = action_line(&actions, 24);
-        assert!(line.spans.iter().any(|span| span.content == "F1"));
+        assert!(line.spans.iter().any(|span| span.content == "Enter"));
+        assert!(line.spans.iter().any(|span| span.content == "add guidance"));
+        assert!(!line.spans.iter().any(|span| span.content == "F1"));
         assert!(!line.spans.iter().any(|span| span.content == "/"));
     }
 
     #[test]
     fn running_footer_keeps_stop_visible_at_narrow_widths() {
-        let actions = [("Enter", "send now"), ("Esc", "stop"), ("F1", "help")];
+        let actions = [("Enter", "add guidance"), ("Esc", "stop"), ("F1", "help")];
         for width in 5..=30 {
             let line = action_line(&actions, width);
             assert!(line.width() <= width);

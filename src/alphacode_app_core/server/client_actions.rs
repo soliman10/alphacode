@@ -28,21 +28,54 @@ const INPUT_SHELL_MAX_OUTPUT_LEN: usize = 30_000;
 
 /// Keep a bounded prefix, but drain through EOF so a full pipe cannot block
 /// the child. The extra byte preserves the existing truncation indicator.
-async fn drain_input_shell_stream(mut reader: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+async fn drain_input_shell_stream_into(
+    mut reader: impl AsyncRead + Unpin,
+    captured: Arc<std::sync::Mutex<Vec<u8>>>,
+) -> std::io::Result<()> {
     let cap = INPUT_SHELL_MAX_OUTPUT_LEN + 1;
-    let mut captured = Vec::with_capacity(cap);
     let mut chunk = [0_u8; 8192];
     loop {
         let read = reader.read(&mut chunk).await?;
         if read == 0 {
-            return Ok(captured);
+            return Ok(());
         }
+        let mut captured = captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let keep = read.min(cap.saturating_sub(captured.len()));
         captured.extend_from_slice(&chunk[..keep]);
     }
 }
 
-async fn bounded_input_shell_output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+#[cfg(test)]
+async fn drain_input_shell_stream(mut reader: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    let captured = Arc::new(std::sync::Mutex::new(Vec::with_capacity(
+        INPUT_SHELL_MAX_OUTPUT_LEN + 1,
+    )));
+    drain_input_shell_stream_into(&mut reader, Arc::clone(&captured)).await?;
+    let bytes = captured
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    Ok(bytes)
+}
+
+/// Hard deadline for an input-line `!cmd`, matching the local TUI path.
+/// There is no cancel for these, so a hung command otherwise leaked its
+/// task and child forever and the client never saw a result or `Done`.
+const INPUT_SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+struct InputShellOutput {
+    status: Option<std::process::ExitStatus>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    timed_out: bool,
+}
+
+async fn bounded_input_shell_output(
+    cmd: &mut Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<InputShellOutput> {
     cmd.kill_on_drop(true);
     let mut child = cmd.spawn()?;
     let stdout = child
@@ -55,15 +88,55 @@ async fn bounded_input_shell_output(cmd: &mut Command) -> std::io::Result<std::p
         .ok_or_else(|| std::io::Error::other("Input shell stderr was not piped"))?;
     // Read both pipes while waiting: draining one after the other deadlocks
     // commands that fill stderr while the parent is waiting for stdout EOF.
-    let (stdout, stderr, status) = tokio::try_join!(
-        drain_input_shell_stream(stdout),
-        drain_input_shell_stream(stderr),
-        child.wait(),
-    )?;
-    Ok(std::process::Output {
+    // The shared captures preserve bytes already read even when a grandchild
+    // keeps a pipe open after the deadline and the drain task must be aborted.
+    let stdout_capture = Arc::new(std::sync::Mutex::new(Vec::with_capacity(
+        INPUT_SHELL_MAX_OUTPUT_LEN + 1,
+    )));
+    let stderr_capture = Arc::new(std::sync::Mutex::new(Vec::with_capacity(
+        INPUT_SHELL_MAX_OUTPUT_LEN + 1,
+    )));
+    let mut stdout_task = tokio::spawn(drain_input_shell_stream_into(
+        stdout,
+        Arc::clone(&stdout_capture),
+    ));
+    let mut stderr_task = tokio::spawn(drain_input_shell_stream_into(
+        stderr,
+        Arc::clone(&stderr_capture),
+    ));
+    let (status, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status) => (Some(status?), false),
+        Err(_) => {
+            let _ = child.kill().await;
+            (None, true)
+        }
+    };
+    // After exit/kill the pipes normally EOF at once and the drains return
+    // the complete capture. Bound the wait so a grandchild that inherited a
+    // pipe cannot reintroduce the hang; aborted drains still keep the prefix
+    // they already read.
+    async fn collect(
+        task: &mut tokio::task::JoinHandle<std::io::Result<()>>,
+        capture: &Arc<std::sync::Mutex<Vec<u8>>>,
+    ) -> Vec<u8> {
+        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut *task)
+            .await
+            .is_err()
+        {
+            task.abort();
+        }
+        capture
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+    let stdout = collect(&mut stdout_task, &stdout_capture).await;
+    let stderr = collect(&mut stderr_task, &stderr_capture).await;
+    Ok(InputShellOutput {
         status,
         stdout,
         stderr,
+        timed_out,
     })
 }
 
@@ -262,15 +335,24 @@ pub(super) fn handle_input_shell(
             cmd.current_dir(dir);
         }
 
-        let result = match bounded_input_shell_output(&mut cmd).await {
+        let result = match bounded_input_shell_output(&mut cmd, INPUT_SHELL_TIMEOUT).await {
             Ok(output) => {
-                let (combined_output, truncated) =
+                let (mut combined_output, truncated) =
                     combine_input_shell_output(&output.stdout, &output.stderr);
+                if output.timed_out {
+                    if !combined_output.is_empty() && !combined_output.ends_with('\n') {
+                        combined_output.push('\n');
+                    }
+                    combined_output.push_str(&format!(
+                        "[timed out after {}s; command killed]",
+                        INPUT_SHELL_TIMEOUT.as_secs()
+                    ));
+                }
                 crate::message::InputShellResult {
                     command,
                     cwd,
                     output: combined_output,
-                    exit_code: output.status.code(),
+                    exit_code: output.status.and_then(|status| status.code()),
                     duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
                     truncated,
                     failed_to_start: false,
@@ -423,6 +505,7 @@ pub(super) fn handle_run_subagent(
                     name: tool_name,
                     output: output_text,
                     error: None,
+                    metadata: output.metadata.clone(),
                 });
                 let persist = {
                     let mut agent_guard = agent.lock().await;
@@ -445,6 +528,7 @@ pub(super) fn handle_run_subagent(
                     name: tool_name,
                     output: error_msg.clone(),
                     error: Some(error_msg.clone()),
+                    metadata: None,
                 });
                 let persist = {
                     let mut agent_guard = agent.lock().await;
@@ -1283,14 +1367,36 @@ mod input_shell_capture_tests {
             .stderr(Stdio::piped());
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            bounded_input_shell_output(&mut cmd),
+            bounded_input_shell_output(&mut cmd, std::time::Duration::from_secs(30)),
         )
         .await
         .expect("both pipes must drain without deadlocking")
         .unwrap();
-        assert!(output.status.success());
+        assert!(output.status.is_some_and(|status| status.success()));
         assert_eq!(output.stdout.len(), INPUT_SHELL_MAX_OUTPUT_LEN + 1);
         assert_eq!(output.stderr.len(), INPUT_SHELL_MAX_OUTPUT_LEN + 1);
+    }
+
+    #[tokio::test]
+    async fn hung_input_shell_is_killed_at_the_deadline_with_partial_output() {
+        #[cfg(windows)]
+        let command = "echo ready & ping -n 31 127.0.0.1 >nul";
+        #[cfg(not(windows))]
+        let command = "printf ready; sleep 30";
+        let mut cmd = build_input_shell_command(command);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            bounded_input_shell_output(&mut cmd, std::time::Duration::from_millis(300)),
+        )
+        .await
+        .expect("deadline must bound a hung command")
+        .unwrap();
+        assert!(output.timed_out);
+        assert!(output.status.is_none());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("ready"));
     }
 
     #[tokio::test]
@@ -1303,8 +1409,10 @@ mod input_shell_capture_tests {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let output = bounded_input_shell_output(&mut cmd).await.unwrap();
-        assert_eq!(output.status.code(), Some(7));
+        let output = bounded_input_shell_output(&mut cmd, std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(output.status.and_then(|status| status.code()), Some(7));
         assert!(String::from_utf8_lossy(&output.stdout).contains("hello"));
         assert!(String::from_utf8_lossy(&output.stderr).contains("warning"));
     }

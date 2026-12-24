@@ -35,6 +35,43 @@ fn draw(picker: &mut SessionPicker, width: u16, height: u16) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn live_claude_footer_keeps_selection_and_alternate_resume_hints() {
+    let mut picker = sample_sessions();
+    let session_id = {
+        let session = &mut picker.all_sessions[0];
+        session.source = SessionSource::ClaudeCode;
+        session.resume_target = ResumeTarget::ClaudeCodeSession {
+            session_id: session.id.clone(),
+            session_path: String::new(),
+        };
+        session.id.clone()
+    };
+    picker.live_presence.insert(
+        session_id.clone(),
+        crate::session::SessionPresence {
+            session_id,
+            pid: 1,
+            streaming: true,
+            streaming_since: None,
+            internal: false,
+        },
+    );
+    picker.rebuild_items();
+    let rows = draw(&mut picker, 220, 18);
+    let footer = rows.last().expect("picker footer");
+    assert!(footer.contains("Enter resume here"), "{footer}");
+    assert!(footer.contains("Tab preview"), "{footer}");
+    assert!(footer.contains("T take over"), "{footer}");
+    assert!(footer.contains("/ search"), "{footer}");
+    let narrow_rows = draw(&mut picker, 160, 18);
+    let narrow_footer = narrow_rows.last().expect("narrow picker footer");
+    assert!(
+        narrow_footer.contains("Enter resume here"),
+        "{narrow_footer}"
+    );
+}
+
 fn sample_sessions() -> SessionPicker {
     let mut picker = SessionPicker::loading();
     picker.loading_message = None;
@@ -84,6 +121,90 @@ fn sample_sessions() -> SessionPicker {
         .collect();
     picker.rebuild_items();
     picker
+}
+
+#[test]
+fn transcript_search_match_appears_when_lazy_preview_loads() {
+    let mut picker = sample_sessions();
+    picker.search_query = "rare transcript phrase".into();
+    picker.rebuild_items();
+    assert_eq!(picker.visible_session_count(), 0);
+
+    let target = picker.all_sessions[0].id.clone();
+    let time = chrono::Utc::now();
+    picker.apply_session_preview(
+        &target,
+        vec![PreviewMessage {
+            role: "user".into(),
+            content: "A rare transcript phrase from earlier work".into(),
+            tool_calls: vec![],
+            tool_data: None,
+            timestamp: Some(time),
+        }],
+    );
+    picker.refresh_loaded_preview_search(&target);
+
+    assert_eq!(picker.visible_session_count(), 1);
+    assert_eq!(
+        picker.selected_session().map(|session| session.id.as_str()),
+        Some(target.as_str())
+    );
+}
+
+#[test]
+fn successful_empty_preview_is_not_loaded_repeatedly() {
+    let mut picker = sample_sessions();
+    let selected = picker
+        .selected_session()
+        .expect("selected session")
+        .id
+        .clone();
+    let selected_index = picker
+        .all_sessions
+        .iter()
+        .position(|session| session.id == selected)
+        .expect("selected session index");
+    picker.all_sessions[selected_index].messages_preview.clear();
+
+    picker.apply_session_preview(&selected, Vec::new());
+    picker.ensure_selected_preview_loading();
+
+    assert!(picker.preview_loaded_sessions.contains(&selected));
+    assert!(picker.pending_preview_load.is_none());
+}
+
+#[test]
+fn session_navigation_does_not_orphan_an_in_flight_preview_loader() {
+    let mut picker = sample_sessions();
+    let first = picker.all_sessions[0].id.clone();
+    let second = picker.all_sessions[1].id.clone();
+    let second_index = picker
+        .find_item_index_for_session_id(&second)
+        .expect("second session index");
+    picker.list_state.select(Some(second_index));
+    let all_sessions_index = picker
+        .all_sessions
+        .iter()
+        .position(|session| session.id == second)
+        .expect("second session data");
+    picker.all_sessions[all_sessions_index]
+        .messages_preview
+        .clear();
+    let (_sender, receiver) = std::sync::mpsc::channel();
+    picker.pending_preview_load = Some(PendingSessionPreviewLoad {
+        session_id: first.clone(),
+        receiver,
+    });
+
+    picker.ensure_selected_preview_loading();
+
+    assert_eq!(
+        picker
+            .pending_preview_load
+            .as_ref()
+            .map(|pending| pending.session_id.as_str()),
+        Some(first.as_str())
+    );
 }
 
 #[test]
@@ -184,9 +305,47 @@ fn empty_search_has_actionable_feedback() {
     picker.search_query = "missing".to_string();
     let rows = draw(&mut picker, 32, 15);
     assert!(rows.iter().any(|row| row.contains("No matching sessions")));
-    assert!(rows.iter().any(|row| row.contains("Edit or clear")));
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("Try a different search"))
+    );
     assert!(rows.last().unwrap().contains("Esc clear"));
     assert!(!rows.iter().any(|row| row.contains("Esc close")));
+}
+
+#[test]
+fn whitespace_search_uses_the_unfiltered_active_empty_state() {
+    let mut picker = SessionPicker::loading();
+    picker.loading_message = None;
+    picker.filter_mode = SessionFilterMode::Active;
+    picker.search_active = true;
+    picker.search_query = "   ".to_string();
+    let rows = draw(&mut picker, 40, 15);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("No other active sessions"))
+    );
+    assert!(!rows.iter().any(|row| row.contains("No matching sessions")));
+    assert!(rows[0].contains("Esc exit"));
+    assert!(!rows[0].contains("Esc clear"));
+}
+
+#[test]
+fn empty_active_search_hint_does_not_claim_escape_closes_the_picker() {
+    let mut picker = SessionPicker::loading();
+    picker.loading_message = None;
+    picker.filter_mode = SessionFilterMode::Active;
+    picker.search_active = true;
+    let rows = draw(&mut picker, 40, 15);
+    assert!(rows.iter().any(|row| row.contains("Esc exit search")));
+    assert!(rows.last().unwrap().contains("Esc exit search"));
+    assert!(rows.iter().any(|row| row.contains("Type to filter")));
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains("Press s to show all sessions"))
+    );
+    assert!(!rows.iter().any(|row| row.contains("Esc to close")));
 }
 
 #[test]

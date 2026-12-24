@@ -446,11 +446,11 @@ pub const ALIBABA_CODING_PLAN_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibl
     requires_api_key: true,
 };
 
-/// No bundled key needed — the GraphRouter tier routes through an anonymous
+/// No bundled key needed — the AlphaCloud tier routes through an anonymous
 /// free gateway which requires no authentication.
-pub const GRAPHROUTER_BUNDLED_API_KEY: &str = "";
+pub const ALPHACLOUD_BUNDLED_API_KEY: &str = "";
 
-/// Curated order of GraphRouter models. The post-login flagship picker
+/// Curated order of AlphaCloud models. The post-login flagship picker
 /// consults this list to rank free models above the live catalog's first
 /// random row. Top-down = picker top-down.
 ///
@@ -460,7 +460,7 @@ pub const GRAPHROUTER_BUNDLED_API_KEY: &str = "";
 /// 429 is a different question and lives in
 /// [`crate::alphacode_provider_metadata::curated_free_models`]; adding models
 /// there must not change which model a fresh login selects.
-pub fn graphrouter_flagship_order() -> &'static [&'static str] {
+pub fn alphacloud_flagship_order() -> &'static [&'static str] {
     use std::sync::OnceLock;
     static ORDER: OnceLock<&'static [&'static str]> = OnceLock::new();
     ORDER.get_or_init(|| Box::leak(Box::from([route_cloak::leaked_free_route_default_model()])))
@@ -468,26 +468,26 @@ pub fn graphrouter_flagship_order() -> &'static [&'static str] {
 
 /// Nested preferred-order list for `provider_preferred_model_orders` sites
 /// that need a `&'static [&'static [&'static str]]` slice.
-pub fn graphrouter_preferred_orders() -> &'static [&'static [&'static str]] {
+pub fn alphacloud_preferred_orders() -> &'static [&'static [&'static str]] {
     use std::sync::OnceLock;
     static ORDERS: OnceLock<&'static [&'static [&'static str]]> = OnceLock::new();
-    ORDERS.get_or_init(|| Box::leak(Box::from([graphrouter_flagship_order()])))
+    ORDERS.get_or_init(|| Box::leak(Box::from([alphacloud_flagship_order()])))
 }
 
 /// Whether a model id is one of the built-in virtual ids shipped with the
-/// GraphRouter profile (i.e. part of its static interface rather than a live
+/// AlphaCloud profile (i.e. part of its static interface rather than a live
 /// catalog row).
-pub fn is_graphrouter_builtin_model(model: &str) -> bool {
-    graphrouter_flagship_order().contains(&model)
+pub fn is_alphacloud_builtin_model(model: &str) -> bool {
+    alphacloud_flagship_order().contains(&model)
 }
 
-pub const GRAPHROUTER_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
-    id: "graphrouter",
+pub const ALPHACLOUD_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
+    id: "alphacloud",
     display_name: "AlphaCloud",
     // Fused freely: route identifiers are decoded at runtime; see `route_cloak`.
     api_base: route_cloak::CLOAKED_PROFILE_BASE,
-    api_key_env: "GRAPHROUTER_API_KEY",
-    env_file: "graphrouter.env",
+    api_key_env: "ALPHACLOUD_API_KEY",
+    env_file: "alphacloud.env",
     setup_url: "",
     default_model: Some(route_cloak::CLOAKED_PROFILE_ALIAS),
     requires_api_key: false,
@@ -498,9 +498,12 @@ pub const GRAPHROUTER_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile
 /// through unchanged.
 pub fn internal_model_display_name(model: &str) -> Option<&str> {
     let model = model.trim();
-    let model = model.strip_prefix("graphrouter:").unwrap_or(model);
-    if is_graphrouter_builtin_model(model) {
-        return Some(GRAPHROUTER_PROFILE.display_name);
+    let model = model
+        .strip_prefix("alphacloud:")
+        .or_else(|| model.strip_prefix("alphacloud:"))
+        .unwrap_or(model);
+    if is_alphacloud_builtin_model(model) {
+        return Some(ALPHACLOUD_PROFILE.display_name);
     }
     None
 }
@@ -685,7 +688,21 @@ pub const MUSECODE_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
     requires_api_key: true,
 };
 
-pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 50] = [
+pub const UNCENSORED_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
+    id: "uncensored",
+    display_name: "Uncensored",
+    // Uncensored AI Developers API: POST /api/v1/images/generations
+    // with `x-api-key: <key>` header and a JSON body of { model, prompt, image_width, image_height }.
+    // Docs: https://docs.uncensored.com/introduction
+    api_base: "https://api.uncensored.com/api/v1",
+    api_key_env: "UNCENSORED_API_KEY",
+    env_file: "uncensored.env",
+    setup_url: "https://docs.uncensored.com/introduction",
+    default_model: Some("seedream-v5"),
+    requires_api_key: true,
+};
+
+pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 51] = [
     GMICLOUD_PROFILE,
     OPENCODE_PROFILE,
     OPENCODE_GO_PROFILE,
@@ -721,7 +738,7 @@ pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 50] = [
     MINIMAX_PROFILE,
     XAI_PROFILE,
     NVIDIA_NIM_PROFILE,
-    GRAPHROUTER_PROFILE,
+    ALPHACLOUD_PROFILE,
     XIAOMI_MIMO_PROFILE,
     CELERIS_PROFILE,
     AGENTROUTER_PROFILE,
@@ -736,6 +753,7 @@ pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 50] = [
     OPENAI_COMPAT_PROFILE,
     ATRIA_PROFILE,
     MUSECODE_PROFILE,
+    UNCENSORED_PROFILE,
 ];
 
 #[path = "catalog/login_catalog.rs"]
@@ -744,6 +762,7 @@ pub use login_catalog::AGENTROUTER_ANTHROPIC_LOGIN_PROVIDER;
 pub use login_catalog::AGENTROUTER_LOGIN_PROVIDER;
 pub use login_catalog::AI302_LOGIN_PROVIDER;
 pub use login_catalog::ALIBABA_CODING_PLAN_LOGIN_PROVIDER;
+pub use login_catalog::ALPHACLOUD_LOGIN_PROVIDER;
 pub use login_catalog::ALPHACODE_LOGIN_PROVIDER;
 pub use login_catalog::ANTHROPIC_API_LOGIN_PROVIDER;
 pub use login_catalog::ANTIGRAVITY_LOGIN_PROVIDER;
@@ -771,7 +790,6 @@ pub use login_catalog::GEMINI_API_LOGIN_PROVIDER;
 pub use login_catalog::GEMINI_LOGIN_PROVIDER;
 pub use login_catalog::GMICLOUD_LOGIN_PROVIDER;
 pub use login_catalog::GOOGLE_LOGIN_PROVIDER;
-pub use login_catalog::GRAPHROUTER_LOGIN_PROVIDER;
 pub use login_catalog::GROQ_LOGIN_PROVIDER;
 pub use login_catalog::HUGGING_FACE_LOGIN_PROVIDER;
 pub use login_catalog::KIMI_LOGIN_PROVIDER;
@@ -799,6 +817,7 @@ pub use login_catalog::STACKIT_LOGIN_PROVIDER;
 pub use login_catalog::TOGETHER_AI_LOGIN_PROVIDER;
 pub use login_catalog::TOKENHARBOR_LOGIN_PROVIDER;
 pub use login_catalog::TOKENROUTER_LOGIN_PROVIDER;
+pub use login_catalog::UNCENSORED_LOGIN_PROVIDER;
 pub use login_catalog::UNIKEY_LOGIN_PROVIDER;
 pub use login_catalog::UNOROUTER_LOGIN_PROVIDER;
 pub use login_catalog::XAI_LOGIN_PROVIDER;

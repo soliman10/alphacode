@@ -15,6 +15,914 @@ use crate::alphacode_security_core::{
 
 static TRANSACTION: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
+// ---------------------------------------------------------------------------
+// Process-local registries (deliberately not persisted state fields).
+//
+// Working directory, ledger-only mode, and exact secret values are
+// session wiring, not hunt evidence. Persisting them would (a) break
+// every `EngagementRuntime` struct literal across the tree and
+// (b) for secret values, write a second plaintext copy into the
+// checkpoint. They are re-registered each turn by the prompt/tool
+// layer that owns them; a restart re-registers before the next tool
+// call, which is the only moment they are consumed.
+// ---------------------------------------------------------------------------
+
+static SESSION_WORKING_DIRS: LazyLock<Mutex<BTreeMap<String, PathBuf>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+static LEDGER_ONLY_SESSIONS: LazyLock<Mutex<std::collections::BTreeSet<String>>> =
+    LazyLock::new(|| Mutex::new(std::collections::BTreeSet::new()));
+static REGISTERED_SECRET_VALUES: LazyLock<Mutex<BTreeMap<String, Vec<String>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Bind a session to its working directory so the runtime can mirror
+/// the findings ledger to `<working_dir>/findings.md` — the file
+/// bench scorers and operators actually read. Without this binding
+/// the mirror is skipped (never guessed from the server process cwd,
+/// which is not the session's directory for remote/client sessions).
+pub fn register_working_dir(session: &str, working_dir: &std::path::Path) {
+    if let Ok(mut dirs) = SESSION_WORKING_DIRS.lock() {
+        dirs.insert(session.to_string(), working_dir.to_path_buf());
+    }
+}
+
+pub fn working_dir_for(session: &str) -> Option<PathBuf> {
+    SESSION_WORKING_DIRS
+        .lock()
+        .ok()
+        .and_then(|dirs| dirs.get(session).cloned())
+}
+
+/// Whether this session runs ledger-only (CTF-style): ledger,
+/// recording, and gates exist, but no hunt scaffold/scope ceremony.
+pub fn is_ledger_only(session: &str) -> bool {
+    LEDGER_ONLY_SESSIONS
+        .lock()
+        .is_ok_and(|sessions| sessions.contains(session))
+}
+
+/// Cap on exact secret values held per session for write-time
+/// redaction. Bounded so a header-rotation loop cannot grow process
+/// memory (and every export's pattern list) without limit.
+const MAX_REGISTERED_SECRET_VALUES_PER_SESSION: usize = 64;
+
+/// Register one exact secret value (e.g. an operator/custom access
+/// header value) for write-time redaction. Exact-value registration
+/// is the only reliable rule for custom headers: their values match
+/// no known secret pattern, which is how an operator access-header
+/// value reached findings.md in plaintext. Values are held in
+/// process memory only, never persisted or logged.
+pub fn register_secret_value(session: &str, value: &str) {
+    let value = value.trim();
+    if value.len() < 4 {
+        return;
+    }
+    let dropped_at_cap = {
+        let Ok(mut registry) = REGISTERED_SECRET_VALUES.lock() else {
+            return;
+        };
+        let values = registry.entry(session.to_string()).or_default();
+        if values.iter().any(|existing| existing == value) {
+            false
+        } else if values.len() >= MAX_REGISTERED_SECRET_VALUES_PER_SESSION {
+            true
+        } else {
+            values.push(value.to_string());
+            false
+        }
+    };
+    if dropped_at_cap {
+        // Never drop silently: past the cap this value will NOT be
+        // exact-redacted on export, which is exactly how a header
+        // value reached findings.md in plaintext. Log the fact
+        // (never the value) so the gap is visible.
+        crate::logging::warn(&format!(
+            "secret-value registry full for session {session} \
+             ({MAX_REGISTERED_SECRET_VALUES_PER_SESSION} values); \
+             a newly registered secret will not be exact-redacted on export"
+        ));
+    }
+}
+
+/// Register every credential-bearing/custom header value in a header
+/// map. Standard non-credential headers (content-type, user-agent,
+/// …) are skipped so redaction does not mangle ordinary prose.
+pub fn register_header_values(session: &str, headers: &BTreeMap<String, String>) {
+    for (name, value) in headers {
+        if header_value_is_secret(name) {
+            register_secret_value(session, value);
+        }
+    }
+}
+
+fn header_value_is_secret(name: &str) -> bool {
+    !matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "content-type"
+            | "accept"
+            | "accept-language"
+            | "accept-encoding"
+            | "user-agent"
+            | "host"
+            | "referer"
+            | "origin"
+            | "connection"
+            | "cache-control"
+            | "content-length"
+    )
+}
+
+/// Every exact secret value known for this state: registered values
+/// plus the operator/custom header values already carried in state
+/// (`session_headers`, guard identity headers, canary/refresh header
+/// inputs). Derived at write time so no second persisted copy exists.
+fn exact_secret_values(state: &EngagementRuntime) -> Vec<String> {
+    let mut values: Vec<String> = Vec::new();
+    let mut push = |name: &str, value: &str| {
+        let value = value.trim();
+        if value.len() >= 4
+            && header_value_is_secret(name)
+            && !values.iter().any(|existing| existing == value)
+        {
+            values.push(value.to_string());
+        }
+    };
+    for headers in state.session_headers.values() {
+        for (name, value) in headers {
+            push(name, value);
+        }
+    }
+    if let Some(guard) = &state.session_guard {
+        for headers in guard.identity_headers.values() {
+            for (name, value) in headers {
+                push(name, value);
+            }
+        }
+        let mut inputs = vec![&guard.canary.input];
+        if let Some(refresh) = &guard.refresh {
+            inputs.push(&refresh.input);
+        }
+        inputs.extend(guard.identity_refreshes.values().map(|call| &call.input));
+        for input in inputs {
+            match &input["headers"] {
+                Value::Object(map) => {
+                    for (name, value) in map {
+                        if let Some(value) = value.as_str() {
+                            push(name, value);
+                        }
+                    }
+                }
+                Value::Array(pairs) => {
+                    for pair in pairs {
+                        if let (Some(name), Some(value)) = (
+                            pair.get(0).and_then(Value::as_str),
+                            pair.get(1).and_then(Value::as_str),
+                        ) {
+                            push(name, value);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // The operator brief itself is stored as the objective and
+    // rendered into the ledger; a credential header declared there
+    // (the bench access header) was never in session_headers or the
+    // registry, so its exact value reached findings.md plaintext.
+    // Harvest it from the objective at write time.
+    for value in credential_header_values(&state.research.objective) {
+        if !values.contains(&value) {
+            values.push(value);
+        }
+    }
+    if let Ok(registry) = REGISTERED_SECRET_VALUES.lock()
+        && let Some(registered) = registry.get(&state.research.session_id)
+    {
+        for value in registered {
+            if !values.contains(value) {
+                values.push(value.clone());
+            }
+        }
+    }
+    values
+}
+
+static EXPORT_REDACTION_ENGINE: LazyLock<crate::secret_management::RedactionEngine> =
+    LazyLock::new(|| {
+        crate::secret_management::RedactionEngine::new(
+            crate::secret_management::RedactionScope::Full,
+        )
+    });
+
+/// Credential-bearing header names: a header whose name carries one
+/// of these markers holds a secret value whatever its exact name is
+/// (custom operator access headers match no known secret pattern).
+fn header_name_is_credential(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (lower.contains('-') || matches!(lower.as_str(), "authorization" | "cookie"))
+        && [
+            "key",
+            "token",
+            "auth",
+            "secret",
+            "password",
+            "passwd",
+            "cookie",
+            "session",
+            "credential",
+            "access",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// Values of credential headers declared in `text`, in any of the
+/// shapes briefs and agent reproductions use: `Name: value`,
+/// `-H 'Name: value'`, `"Name": "value"`, `Name=value`. A value
+/// must look like a token (no spaces, >=12 chars, digit or
+/// separator present, or >=24 chars) so prose like "access:
+/// granted" is never harvested. `Bearer`/`Basic` schemes harvest
+/// the token after the scheme.
+pub fn credential_header_values(text: &str) -> Vec<String> {
+    let mut values: Vec<String> = Vec::new();
+    for line in text.lines() {
+        for (idx, ch) in line.char_indices() {
+            if ch != ':' && ch != '=' {
+                continue;
+            }
+            let name: String = line[..idx]
+                .chars()
+                .rev()
+                .take_while(|c| {
+                    c.is_ascii_alphanumeric() || *c == '-' || matches!(c, '"' | '\'' | '`' | ' ')
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<String>()
+                .trim_matches([' ', '\t', '"', '\'', '`'])
+                .to_string();
+            if name.len() < 3 || !header_name_is_credential(&name) {
+                continue;
+            }
+            let rest = line[idx + 1..].trim_start_matches([' ', '\t', '"', '\'', '`']);
+            let mut tokens = rest.split(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';' | ')' | ']')
+            });
+            let mut value = tokens.next().unwrap_or("");
+            if value.eq_ignore_ascii_case("bearer") || value.eq_ignore_ascii_case("basic") {
+                value = tokens.next().unwrap_or("");
+            }
+            let value = value.trim_end_matches(['.', ')']);
+            let token_like = value.len() >= 12
+                && value.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '=')
+                })
+                && (value.len() >= 24
+                    || value.chars().any(|c| c.is_ascii_digit())
+                    || value.contains(['-', '_']));
+            if token_like && !values.iter().any(|existing| existing == value) {
+                values.push(value.to_string());
+            }
+        }
+    }
+    values
+}
+
+/// Redact credential-header values declared in `text` itself, plus
+/// every bare copy of those values elsewhere in the text. This is
+/// the rule that holds when the registry never learned the value:
+/// the declaration shape is the evidence.
+pub fn redact_credential_headers(text: &str) -> String {
+    let mut out = text.to_string();
+    for value in credential_header_values(text) {
+        out = out.replace(&value, "[REDACTED_HEADER]");
+    }
+    out
+}
+
+/// Redact text bound for disk/report/export: pattern rules plus the
+/// exact-value registry fed into `custom_patterns` (regex-escaped —
+/// the values are literals, not patterns; `custom_patterns` was
+/// previously never populated by any caller). The redaction result's
+/// provenance (which would carry the escaped value) is discarded.
+pub fn redact_for_export(state: &EngagementRuntime, text: &str) -> String {
+    let context = crate::secret_management::RedactionContext {
+        scope: crate::secret_management::RedactionScope::Full,
+        session_id: Some(state.research.session_id.clone()),
+        custom_patterns: exact_secret_values(state)
+            .iter()
+            .map(|value| regex::escape(value))
+            .collect(),
+        ..Default::default()
+    };
+    redact_credential_headers(&EXPORT_REDACTION_ENGINE.redact(text, context).redacted)
+}
+
+/// The ledger text as exported to disk: rendered, then redacted.
+/// Audit/refresh comparators must compare against this, not the raw
+/// render, or a correctly redacted ledger reads as drift.
+pub fn render_exported_ledger(state: &EngagementRuntime) -> String {
+    redact_for_export(state, &state.research.render_findings_ledger())
+}
+
+/// Finding counts for the closing summary. `confirmed` requires both
+/// the confirmed/report stage *and* reportable recorded proof — a
+/// stage label alone is not confirmation. `partial` is work in
+/// flight (reproduction through program-check, plus confirmed-stage
+/// findings whose proof does not yet verify).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FindingsCounts {
+    pub confirmed: usize,
+    pub candidate: usize,
+    pub partial: usize,
+    pub dead_end: usize,
+    pub coverage_gaps: usize,
+    pub unrecorded_network_calls: u64,
+    pub indeterminate_calls: usize,
+}
+
+pub fn findings_counts(state: &EngagementRuntime) -> FindingsCounts {
+    use crate::alphacode_security_core::finding::FindingStage;
+    let mut counts = FindingsCounts {
+        coverage_gaps: state.research.investigation.coverage_gaps().len(),
+        unrecorded_network_calls: state.unrecorded_network_calls,
+        indeterminate_calls: state.calls.values().filter(|r| !r.finished).count(),
+        ..Default::default()
+    };
+    for finding in &state.research.findings {
+        match finding.stage {
+            FindingStage::ConfirmedFinding | FindingStage::Report => {
+                if finding.is_reportable(&state.exchanges) {
+                    counts.confirmed += 1;
+                } else {
+                    counts.partial += 1;
+                }
+            }
+            FindingStage::Observation | FindingStage::Hypothesis | FindingStage::Candidate => {
+                counts.candidate += 1;
+            }
+            FindingStage::Blocked | FindingStage::Rejected => counts.dead_end += 1,
+            _ => counts.partial += 1,
+        }
+    }
+    counts
+}
+
+/// Runtime closing-summary block: counts and gaps, computed from
+/// state, never agent prose. Refreshed on every mirror write;
+/// `reason` is set on finalize/termination paths.
+pub fn closing_summary(state: &EngagementRuntime, reason: Option<&str>) -> String {
+    let counts = findings_counts(state);
+    let mut out = String::from(
+        "## Closing summary (runtime)
+
+",
+    );
+    match reason {
+        Some(reason) => out.push_str(&format!(
+            "Finalised: {reason}.
+
+"
+        )),
+        None => out.push_str(
+            "Snapshot refreshed on every recorded update and by heartbeat at least \
+                 every 60s while the process lives; finalised on termination.\n\n",
+        ),
+    }
+    out.push_str(&format!(
+        "- Confirmed (reportable recorded proof): {}\n\
+         - Candidates (not yet validated): {}\n\
+         - Partial (in validation / proof not yet reportable): {}\n\
+         - Blocked / rejected dead ends: {}\n\
+         - Coverage gaps: {}\n\
+         - Evidence-unrecorded network calls: {}\n\
+         - Indeterminate (unfinished) tool calls: {}\n",
+        counts.confirmed,
+        counts.candidate,
+        counts.partial,
+        counts.dead_end,
+        counts.coverage_gaps,
+        counts.unrecorded_network_calls,
+        counts.indeterminate_calls,
+    ));
+    // Operator posture, computed from state on every refresh: scope
+    // installation, coverage planning, and the submission decision
+    // are the three gates a reader must not have to infer. Each line
+    // names the exact operator/agent action that clears it.
+    match &state.policy {
+        Some(policy) => out.push_str(&format!(
+            "- Scope: installed ({}){}\n",
+            policy.summary(),
+            state
+                .scope_grant
+                .as_ref()
+                .map(|grant| format!(", grant via {}", grant.source))
+                .unwrap_or_default()
+        )),
+        None => out.push_str(
+            "- Scope: NOT INSTALLED — findings are scope-unverified, never \
+             scope-approved. Operator handoff with exact commands is at the top of \
+             this section and in hunt/operator-scope-request.md.\n",
+        ),
+    }
+    let coverage = crate::operator_handoff::coverage_posture(state);
+    if coverage["planned"] == true {
+        out.push_str(&format!(
+            "- Coverage matrix: planned ({} surface(s) x {} class(es), {} cells, \
+             {:.0}% exercised, {} gap(s))\n",
+            coverage["surfaces"],
+            coverage["classes"],
+            coverage["cells"],
+            coverage["exercised_fraction"].as_f64().unwrap_or(0.0) * 100.0,
+            coverage["gaps"],
+        ));
+    } else {
+        out.push_str(
+            "- Coverage matrix: UNPLANNED — coverage is unknown, not complete. Plan \
+             it with investigation action=coverage.\n",
+        );
+    }
+    let decision = crate::operator_handoff::submission_decision(state);
+    out.push_str(&format!(
+        "- Operator submission decision: {} (submission report: \
+         hunt/submission-report.md{})\n",
+        decision["state"].as_str().unwrap_or("pending"),
+        if decision["state"] == "pending" {
+            "; watermarked DRAFT until the operator records a decision"
+        } else {
+            ""
+        },
+    ));
+    // Named unrecorded calls, not a bare count: exactly which
+    // network activity never reached the ledger (most recent 20;
+    // the full window is in investigation status).
+    for call in state.unrecorded_network.iter().rev().take(20) {
+        out.push_str(&format!(
+            "- Evidence unrecorded: {} {} at {} (receipt {}) — {}\n",
+            call.tool,
+            call.target.as_deref().unwrap_or("(destination unknown)"),
+            call.at,
+            call.call_id,
+            call.reason
+        ));
+    }
+    if state.unrecorded_network_calls as usize > state.unrecorded_network.len() {
+        out.push_str(&format!(
+            "- Evidence unrecorded list is a recent window: {} of {} total calls named.\n",
+            state.unrecorded_network.len(),
+            state.unrecorded_network_calls
+        ));
+    }
+    for entry in reassessment_queue(state) {
+        out.push_str(&format!(
+            "- Pending reassessment: {} ({}) triggers={} reopen when: {}\n",
+            entry["lead_id"].as_str().unwrap_or("?"),
+            entry["asset"].as_str().unwrap_or("?"),
+            entry["triggers"],
+            entry["reopen_condition"].as_str().unwrap_or("?"),
+        ));
+    }
+    for streak in state.controls.converged_surfaces() {
+        out.push_str(&format!(
+            "- Probe loop converged (parked, not a finding): {} — {} attempts, \
+             last {} returned no new evidence. Reopen when: {}\n",
+            streak.surface, streak.attempts, streak.no_new_evidence_streak, streak.reopen_condition
+        ));
+    }
+    out
+}
+
+const RUNTIME_SECTION_START: &str = "<!-- alphacode:runtime-findings:start -->";
+const RUNTIME_SECTION_END: &str = "<!-- alphacode:runtime-findings:end -->";
+
+/// Split existing findings.md into the agent-authored parts around
+/// the runtime section: `(before, after)`. With no markers the
+/// whole file is agent-authored: `(existing, "")`.
+fn split_agent_sections(existing: &str) -> (&str, &str) {
+    if let (Some(start), Some(end)) = (
+        existing.find(RUNTIME_SECTION_START),
+        existing.find(RUNTIME_SECTION_END),
+    ) && end > start
+    {
+        return (
+            &existing[..start],
+            &existing[end + RUNTIME_SECTION_END.len()..],
+        );
+    }
+    (existing, "")
+}
+
+/// Audit one agent-authored findings section: annotate every flag
+/// with no recorded provenance UNPROVEN (invented and placeholder
+/// flags alike), clear the annotation from flags since proven, and
+/// redact registered/declared credential values. This mirror-time
+/// sweep is what makes provenance hold on *every* write path —
+/// write/edit tools, bash heredocs, swarm workers — none of which
+/// pass a dispatch guard for findings content. The claim checker
+/// alone only saw the final chat report, and only after two failed
+/// corrections, so agent findings shipped unaudited.
+fn sweep_agent_section(state: &EngagementRuntime, agent: &str) -> String {
+    let corpus = flag_corpus(state);
+    let mut out = crate::alphacode_security_core::proof::annotate_unproven_flags(agent, &corpus);
+    // A flag annotated before its capture was recorded must not stay
+    // branded UNPROVEN once provenance exists.
+    for claim in crate::alphacode_security_core::proof::audit_flag_claims(agent, &corpus) {
+        if claim.provenance.is_proven() {
+            out = out.replace(
+                &format!(
+                    "{} [UNPROVEN \u{2014} not in any recorded response]",
+                    claim.flag
+                ),
+                &claim.flag,
+            );
+        }
+    }
+    // Exact/declared credential values only — not the pattern
+    // engine, whose Full scope would mangle the evidence excerpts
+    // (cards, SSNs) that are the finding's proof.
+    let mut secrets = exact_secret_values(state);
+    secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    for value in &secrets {
+        out = out.replace(value.as_str(), "[REDACTED_CUSTOM]");
+    }
+    redact_credential_headers(&out)
+}
+
+/// Whether the agent-authored parts of `existing` already pass the
+/// sweep unchanged. A bare unproven flag or a credential value in
+/// agent prose means the mirror is NOT current, however fresh the
+/// runtime section is — the old check looked only at the runtime
+/// section and exact secrets, so an unchanged-ledger flush after an
+/// agent write early-returned and the sweep never ran.
+fn agent_sections_clean(state: &EngagementRuntime, existing: &str) -> bool {
+    let (before, after) = split_agent_sections(existing);
+    sweep_agent_section(state, before) == before && sweep_agent_section(state, after) == after
+}
+
+/// Merge the runtime-managed section into existing findings.md
+/// content. Choice, deliberately: a clearly delimited section that
+/// the runtime owns and refreshes in place, preserving everything
+/// the agent authored outside the markers except the provenance/
+/// redaction sweep. Clobbering
+/// the whole file would destroy agent notes; append-only would let
+/// stale counts accumulate and freeze (the measured 46-minute stale
+/// findings.md). With no markers present the section is appended.
+fn merge_runtime_section(existing: &str, section: &str) -> String {
+    if let (Some(start), Some(end)) = (
+        existing.find(RUNTIME_SECTION_START),
+        existing.find(RUNTIME_SECTION_END),
+    ) && end > start
+    {
+        let tail = &existing[end + RUNTIME_SECTION_END.len()..];
+        return format!("{}{section}{tail}", &existing[..start]);
+    }
+    if existing.trim().is_empty() {
+        return format!("{section}\n");
+    }
+    let separator = if existing.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    format!("{existing}{separator}{section}\n")
+}
+
+/// The delimited runtime section mirrored into cwd findings.md:
+/// header, redacted ledger, closing summary. Takes the already
+/// rendered+redacted ledger so a flush renders it once and shares
+/// it between the hunt-dir ledger and this mirror.
+fn runtime_findings_section(
+    state: &EngagementRuntime,
+    reason: Option<&str>,
+    exported_ledger: &str,
+) -> String {
+    // The operator handoff leads the section when scope is missing:
+    // a reader opening findings.md sees the exact install commands
+    // before any finding, and every finding below is labelled
+    // scope-unverified until the operator acts.
+    let handoff = crate::operator_handoff::scope_request_markdown(state, &[], &[], None, None)
+        .map(|markdown| format!("{}\n", redact_for_export(state, &markdown)))
+        .unwrap_or_default();
+    format!(
+        "{RUNTIME_SECTION_START}\n\
+         <!-- Runtime-managed: refreshed from the engagement ledger on every recorded update.          Agent-authored content outside these markers is preserved. -->\n\n\
+         {handoff}{}\n{}\n{RUNTIME_SECTION_END}",
+        exported_ledger.trim_end(),
+        redact_for_export(state, &closing_summary(state, reason)),
+    )
+}
+
+/// Atomically replace a text file: write a temp file in the same
+/// directory, then rename over the destination, so a kill mid-write
+/// leaves either the complete old file or the complete new one —
+/// never a truncated mix. No fsync: callers are mirrors/annotations
+/// of durable state elsewhere, not the source of truth, and the
+/// existing atomic writers are wrong for a working directory
+/// (`write_private_atomic` fsyncs and tightens the parent directory
+/// to owner-only; storage's staged writer is JSON-only in its fast
+/// form and leaves a `.bak` in its durable form). An existing
+/// file's permissions are carried over on Unix; a symlinked
+/// destination is followed to its target, as a plain write would.
+pub(crate) fn write_text_atomic(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let target = if path
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    if let Ok(metadata) = std::fs::metadata(&target) {
+        let _ = std::fs::set_permissions(temporary.path(), metadata.permissions());
+    }
+    temporary.write_all(content.as_bytes())?;
+    temporary.persist(&target).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Last verified mirror verdict for one session's findings.md,
+/// keyed by the file's length+mtime and the exact-secret set it was
+/// checked against. Lets an unchanged flush skip re-reading and
+/// re-scanning the whole file for every secret on every tool call.
+/// A same-length edit inside one mtime tick can evade the stamp;
+/// the next ledger change or secret registration re-checks anyway,
+/// and the mirror itself still read-compares before writing.
+#[derive(Clone, PartialEq)]
+struct MirrorStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    secrets_fingerprint: String,
+    corpus_fingerprint: String,
+    current: bool,
+}
+
+static MIRROR_STAMPS: LazyLock<Mutex<BTreeMap<(String, PathBuf), MirrorStamp>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Length + mtime (nanoseconds since the epoch) of a file, or
+/// `None` when it does not exist / cannot be stat'ed. The cheap
+/// "did anything change" check for heartbeat ticks and small
+/// sidecar caches: one stat instead of a read+render+scan. On Unix
+/// the device+inode pair is included: checkpoint writes publish by
+/// renaming a fresh temp file, so every write — ours or another
+/// process's — lands on a new inode and a stamp match cannot be a
+/// same-length/same-mtime-tick rewrite. (Inode reuse after the old
+/// file is unlinked remains theoretically possible; it would also
+/// need the same length and nanosecond mtime.) Windows has no
+/// stable std inode, so it relies on length+mtime alone.
+#[derive(Clone, PartialEq)]
+struct FileStamp {
+    len: u64,
+    modified_nanos: Option<u128>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let (device, inode) = {
+        use std::os::unix::fs::MetadataExt as _;
+        (metadata.dev(), metadata.ino())
+    };
+    Some(FileStamp {
+        len: metadata.len(),
+        modified_nanos: metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos()),
+        #[cfg(unix)]
+        device,
+        #[cfg(unix)]
+        inode,
+    })
+}
+
+fn secrets_fingerprint(values: &[String]) -> String {
+    let mut hasher = Sha256::new();
+    for value in values {
+        hasher.update(value.as_bytes());
+        hasher.update([0u8]);
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn mirror_stamp_for(
+    path: &std::path::Path,
+    state: &EngagementRuntime,
+    content: &str,
+) -> Option<MirrorStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    // The stamp must describe the bytes the verdict was computed
+    // from; if the file changed under us, record nothing.
+    if metadata.len() != content.len() as u64 {
+        return None;
+    }
+    let secrets = exact_secret_values(state);
+    Some(MirrorStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        secrets_fingerprint: secrets_fingerprint(&secrets),
+        corpus_fingerprint: corpus_fingerprint(state),
+        current: content.contains(RUNTIME_SECTION_START)
+            && content.contains(RUNTIME_SECTION_END)
+            && !secrets.iter().any(|value| content.contains(value.as_str()))
+            && agent_sections_clean(state, content),
+    })
+}
+
+/// Fingerprint of the proven-flag corpus: when a capture lands, a
+/// previously correct UNPROVEN annotation becomes stale, so the
+/// stamp must miss and the sweep re-run even if the file is
+/// untouched.
+///
+/// Cached per session behind a structural key. The uncached scan
+/// walks up to ~4 MB of exchange bodies (500 retained × 8 KB) and
+/// ran on every flush — in the stamp check itself, so the stamp
+/// could never save it, and again when recording the stamp. The
+/// key folds only metadata (counts, archived-drain count, URLs,
+/// statuses, text lengths, proof keys, synthetic-note lengths):
+/// every corpus mutation in this codebase appends an exchange,
+/// drains the archive (archived count + first exchange change),
+/// inserts/removes a proof, or appends a synthetic-receipt finding,
+/// and each of those moves the key. Residual, same class as the
+/// mirror stamp's mtime tick: an in-place same-length body edit
+/// with the same URL/status would evade the key; no code path
+/// mutates a recorded exchange body in place. The fingerprint
+/// value itself is unchanged.
+#[derive(Clone, Debug, PartialEq)]
+struct CorpusKey {
+    exchanges: usize,
+    archived_exchanges: u64,
+    proofs: usize,
+    findings: usize,
+    corpus_bytes: u64,
+    fold: u64,
+}
+
+static CORPUS_FINGERPRINTS: LazyLock<Mutex<BTreeMap<String, (CorpusKey, String)>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn corpus_key(state: &EngagementRuntime) -> CorpusKey {
+    // FNV-1a fold over corpus metadata in corpus order.
+    let mut fold: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for byte in bytes {
+            fold ^= u64::from(*byte);
+            fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        fold ^= 0xff;
+        fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let mut corpus_bytes: u64 = 0;
+    let mut mix_exchange = |exchange: &HttpExchange, mix: &mut dyn FnMut(&[u8])| {
+        mix(exchange.url.as_bytes());
+        mix(&exchange.status.to_le_bytes());
+        if let Some(body) = &exchange.response_body {
+            corpus_bytes = corpus_bytes.saturating_add(body.len() as u64);
+            mix(&body.len().to_le_bytes());
+        }
+        for (_, value) in &exchange.response_headers {
+            corpus_bytes = corpus_bytes.saturating_add(value.len() as u64);
+            mix(&value.len().to_le_bytes());
+        }
+    };
+    for exchange in &state.exchanges {
+        mix_exchange(exchange, &mut mix);
+    }
+    for (key, proof) in &state.proofs {
+        mix(key.as_bytes());
+        if let Some(exchange) = &proof.test_exchange {
+            mix_exchange(exchange, &mut mix);
+        }
+    }
+    for finding in &state.research.findings {
+        if finding.tags.iter().any(|tag| tag == "synthetic_receipt") {
+            mix(finding.id.as_bytes());
+            for note in &finding.notes {
+                corpus_bytes = corpus_bytes.saturating_add(note.len() as u64);
+                mix(&note.len().to_le_bytes());
+            }
+        }
+    }
+    CorpusKey {
+        exchanges: state.exchanges.len(),
+        archived_exchanges: state.archived_exchanges,
+        proofs: state.proofs.len(),
+        findings: state.research.findings.len(),
+        corpus_bytes,
+        fold,
+    }
+}
+
+fn corpus_fingerprint(state: &EngagementRuntime) -> String {
+    let key = corpus_key(state);
+    if let Ok(cache) = CORPUS_FINGERPRINTS.lock()
+        && let Some((cached_key, fingerprint)) = cache.get(&state.research.session_id)
+        && *cached_key == key
+    {
+        return fingerprint.clone();
+    }
+    let fingerprint = corpus_fingerprint_uncached(state);
+    if let Ok(mut cache) = CORPUS_FINGERPRINTS.lock() {
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(
+            state.research.session_id.clone(),
+            (key, fingerprint.clone()),
+        );
+    }
+    fingerprint
+}
+
+fn corpus_fingerprint_uncached(state: &EngagementRuntime) -> String {
+    let mut hasher = Sha256::new();
+    for text in flag_corpus(state) {
+        for flag in crate::alphacode_security_core::flag_provenance::extract_flag_tokens(text) {
+            hasher.update(flag.as_bytes());
+            hasher.update([0u8]);
+        }
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn record_mirror_stamp(
+    session: &str,
+    path: &std::path::Path,
+    state: &EngagementRuntime,
+    content: &str,
+) {
+    let Some(stamp) = mirror_stamp_for(path, state, content) else {
+        return;
+    };
+    if let Ok(mut stamps) = MIRROR_STAMPS.lock() {
+        if stamps.len() >= 256 {
+            stamps.clear();
+        }
+        stamps.insert((session.to_string(), path.to_path_buf()), stamp);
+    }
+}
+
+/// Mirror the ledger into `<working_dir>/findings.md`. Best-effort:
+/// a failed mirror warns and never fails the transaction (the
+/// durable state already stands), but it is attempted on every
+/// flush so the scored file can never silently freeze again.
+#[cfg(test)]
+fn mirror_findings_to_working_dir(session: &str, state: &EngagementRuntime, reason: Option<&str>) {
+    mirror_findings_with_exported_ledger(session, state, reason, &render_exported_ledger(state));
+}
+
+fn mirror_findings_with_exported_ledger(
+    session: &str,
+    state: &EngagementRuntime,
+    reason: Option<&str>,
+    exported_ledger: &str,
+) {
+    let Some(working_dir) = working_dir_for(session) else {
+        return;
+    };
+    if !working_dir.is_dir() {
+        return; // Never recreate a deleted working directory.
+    }
+    let path = working_dir.join("findings.md");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let (before, after) = split_agent_sections(&existing);
+    let swept = format!(
+        "{}{}{}",
+        sweep_agent_section(state, before),
+        &existing[before.len()..existing.len() - after.len()],
+        sweep_agent_section(state, after),
+    );
+    let merged = merge_runtime_section(
+        &swept,
+        &runtime_findings_section(state, reason, exported_ledger),
+    );
+    if merged == existing {
+        record_mirror_stamp(session, &path, state, &existing);
+        return;
+    }
+    match write_text_atomic(&path, &merged) {
+        Ok(()) => record_mirror_stamp(session, &path, state, &merged),
+        Err(error) => crate::logging::warn(&format!(
+            "findings.md mirror failed ({}): {error}",
+            path.display()
+        )),
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CallReceipt {
     pub tool: String,
@@ -386,18 +1294,97 @@ pub struct EngagementRuntime {
     /// archived call id is still refused after its receipt drained.
     #[serde(default)]
     pub archived_call_id_hashes: std::collections::BTreeSet<String>,
-    /// Network bash calls whose evidence could not be recorded as an
-    /// exchange (dynamic destination, interpreter code, scanner).
-    /// Counted so the evidence gap is visible in `summary` instead of
-    /// silently darkening every gate that keys on exchanges (P4).
+    /// Network calls whose evidence could not be recorded as an
+    /// exchange (dynamic destination, interpreter code, scanner,
+    /// browser eval fetch, failed direct-HTTP call). Counted so the
+    /// evidence gap is visible in `summary` instead of silently
+    /// darkening every gate that keys on exchanges (P4).
     #[serde(default)]
     pub unrecorded_network_calls: u64,
+    /// The most recent unrecorded network calls, named (tool, host,
+    /// time, reason) so the gap is auditable instead of a bare
+    /// count. Bounded window; `unrecorded_network_calls` is the
+    /// engagement total and may exceed this list's length.
+    #[serde(default)]
+    pub unrecorded_network: Vec<UnrecordedNetworkCall>,
+    /// Why each parked hypothesis was deferred and what reopens it.
+    /// `parked` (lead id -> parked-at) remains the queue-exclusion
+    /// authority every existing consumer reads; this map is the
+    /// reason/trigger record beside it. Entries may be absent for
+    /// leads parked by older checkpoints or paths that only stamp
+    /// the timestamp — summary synthesizes the reason from the
+    /// lead's blocker/status then.
+    #[serde(default)]
+    pub parked_details: BTreeMap<String, ParkedHypothesis>,
+    /// Mutating-request fingerprints already fired in this
+    /// engagement (duplicate side-effect guard): fingerprint ->
+    /// first/prior receipt reference. Warning-only by design (see
+    /// `mutating_duplicate_warning`); bounded, oldest evicted.
+    #[serde(default)]
+    pub mutating_requests: BTreeMap<String, MutatingRequestRecord>,
+    /// When an `oob` listener was first started in this engagement
+    /// (observed through the tool layer). Blind-class leads blocked
+    /// on "no listener" become reassessment candidates once this
+    /// is set; the listener itself lives in the tool, not state.
+    #[serde(default)]
+    pub oob_listener_started_at: Option<String>,
+    /// Most recent OOB callback hit observed via `oob` poll output.
+    #[serde(default)]
+    pub oob_last_hit_at: Option<String>,
     /// The operator's latest next-step decision, mirrored from
     /// `operator_decision.json` into state so status/rank surfaces
     /// actually consume it (P6: the file was write-only).
     #[serde(default)]
     pub last_operator_decision: Option<Value>,
 }
+
+/// One network call whose exchange never reached the ledger.
+/// `target` is scheme://host/path only — query, fragment and
+/// userinfo are stripped because they carry tokens; the call
+/// receipt (tool, output hash, completion time) is the provenance
+/// anchor, referenced by `call_id`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UnrecordedNetworkCall {
+    pub call_id: String,
+    pub tool: String,
+    pub host: Option<String>,
+    pub target: Option<String>,
+    pub at: String,
+    pub reason: String,
+}
+
+/// Deferral record for a parked hypothesis: why it is parked and
+/// the condition that reopens it. Surfacing only — nothing here
+/// auto-executes a probe when the trigger fires.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ParkedHypothesis {
+    pub parked_at: String,
+    pub reason: String,
+    pub reopen_trigger: String,
+}
+
+/// Prior firing of one mutating-request fingerprint. Body is a
+/// hash only (bodies carry credentials); path excludes the query
+/// (the query is inside the fingerprint, never stored).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MutatingRequestRecord {
+    pub method: String,
+    pub host: String,
+    pub path: String,
+    pub body_sha256: String,
+    pub first_call_id: String,
+    pub last_call_id: String,
+    pub first_at: String,
+    pub last_at: String,
+    pub count: u64,
+}
+
+/// Retained unrecorded-call detail rows. The counter is unbounded;
+/// the named list is a recent window so state stays small on a
+/// weeks-long hunt.
+const MAX_UNRECORDED_NETWORK_DETAIL: usize = 200;
+/// Retained mutating-request fingerprints; oldest evicted first.
+const MAX_MUTATING_REQUEST_FINGERPRINTS: usize = 512;
 
 pub fn path(session: &str) -> Result<PathBuf> {
     Ok(crate::storage::alphacode_dir()?
@@ -408,12 +1395,175 @@ pub fn path(session: &str) -> Result<PathBuf> {
         )))
 }
 
-pub fn read(session: &str) -> Result<Option<EngagementRuntime>> {
-    let path = path(session)?;
-    if !path.exists() {
-        return Ok(None);
+// ---------------------------------------------------------------------------
+// In-memory checkpoint cache (the structural slice of the deferred
+// journal redesign that needs no format change).
+//
+// Before: every `read` re-read and re-parsed the whole checkpoint
+// and every `update` did the same before rewriting it whole —
+// 5-7 full parses + 2-3 whole-file rewrites per tool call on a
+// mature hunt (500 exchanges, 10k receipts, MB-scale state), all
+// synchronous under the global TRANSACTION mutex. The writes stay:
+// reserve-before-side-effect and observe-after are crash points,
+// and batching or deferring them would change the
+// indeterminate-receipt semantics resume relies on. What goes is
+// the redundant parsing around them.
+//
+// Crash/resume equivalence, point by point:
+// - The cache is write-through only. An entry is stored after the
+//   checkpoint write it mirrors has completed (stamp stat'ed
+//   immediately after the rename, before the findings flush), so
+//   a crash loses nothing the disk did not already have; resume
+//   re-parses from disk exactly as before.
+// - `update`/`ensure_started_in` *take* the entry out before
+//   mutating. A failed closure, integrity check, or write leaves
+//   no entry behind — the next access re-parses the untouched
+//   disk state, identical to the old discard-on-error behaviour.
+//   A concurrent reader during a transaction likewise misses and
+//   parses the pre-transaction file, as it did when the write was
+//   still in flight.
+// - Every hit is validated against the file's current stamp
+//   (length + mtime + Unix device/inode; see `FileStamp`), so a
+//   checkpoint rewritten by another process invalidates the entry
+//   on next access. Cross-process writers were never locked
+//   against each other (last writer wins, as before); the one new
+//   residual is a foreign write landing in the microseconds
+//   between our rename and the stamp stat, which would pair our
+//   state with their stamp until the file next changes.
+// - Cached state is exactly what `read_uncached` would produce:
+//   archived-hash index cleared, dedup rebuilt from
+//   `root_candidates` (the only dedup submissions in the tree
+//   also push the candidate there, so a mutated-then-stored
+//   state's dedup equals a fresh rebuild).
+// - `rendered_ledger` caches the findings-ledger render of the
+//   stored state so `update` pays one render (after) instead of
+//   two (before + after). It is stored atomically with the state
+//   it renders, under the same stamp.
+//
+// The cache lock is held only for map operations and `Arc`
+// clones — never across I/O, parsing, rendering, or caller
+// closures — so it adds no new serialization point. Entries are
+// LRU-capped: a mature state is MB-scale and a swarm must not
+// pin one per session forever.
+// ---------------------------------------------------------------------------
+
+struct CachedEngagement {
+    stamp: FileStamp,
+    state: std::sync::Arc<EngagementRuntime>,
+    rendered_ledger: Option<String>,
+    last_used: u64,
+}
+
+struct EngagementCache {
+    entries: BTreeMap<(String, PathBuf), CachedEngagement>,
+    tick: u64,
+}
+
+static STATE_CACHE: LazyLock<Mutex<EngagementCache>> = LazyLock::new(|| {
+    Mutex::new(EngagementCache {
+        entries: BTreeMap::new(),
+        tick: 0,
+    })
+});
+
+const MAX_CACHED_ENGAGEMENTS: usize = 8;
+
+/// Validated cache hit as a shared reference: callers clone or
+/// project from it *outside* the cache lock. A stamp mismatch
+/// evicts the stale entry and reports a miss.
+fn cache_lookup(
+    session: &str,
+    path: &std::path::Path,
+) -> Option<std::sync::Arc<EngagementRuntime>> {
+    let stamp = file_stamp(path)?;
+    let mut cache = STATE_CACHE.lock().ok()?;
+    let key = (session.to_string(), path.to_path_buf());
+    if cache
+        .entries
+        .get(&key)
+        .is_some_and(|entry| entry.stamp != stamp)
+    {
+        cache.entries.remove(&key);
+        return None;
     }
-    let mut state: EngagementRuntime = crate::storage::read_json(&path)?;
+    cache.tick += 1;
+    let tick = cache.tick;
+    let entry = cache.entries.get_mut(&key)?;
+    entry.last_used = tick;
+    Some(entry.state.clone())
+}
+
+/// Take the validated entry out for a transaction. Removal is the
+/// invalidation: whatever the transaction does next — fail, panic,
+/// or write — no pre-transaction copy can be served afterwards
+/// unless the transaction itself stores the post-write state.
+fn cache_take(
+    session: &str,
+    path: &std::path::Path,
+) -> Option<(EngagementRuntime, Option<String>)> {
+    let stamp = file_stamp(path);
+    let mut cache = STATE_CACHE.lock().ok()?;
+    let key = (session.to_string(), path.to_path_buf());
+    let entry = cache.entries.remove(&key)?;
+    if stamp.as_ref() != Some(&entry.stamp) {
+        return None;
+    }
+    let state = std::sync::Arc::try_unwrap(entry.state).unwrap_or_else(|shared| (*shared).clone());
+    Some((state, entry.rendered_ledger))
+}
+
+fn cache_store(
+    session: &str,
+    path: &std::path::Path,
+    stamp: Option<FileStamp>,
+    state: EngagementRuntime,
+    rendered_ledger: Option<String>,
+) {
+    let Some(stamp) = stamp else {
+        return;
+    };
+    let Ok(mut cache) = STATE_CACHE.lock() else {
+        return;
+    };
+    cache.tick += 1;
+    let tick = cache.tick;
+    let key = (session.to_string(), path.to_path_buf());
+    if !cache.entries.contains_key(&key) {
+        while cache.entries.len() >= MAX_CACHED_ENGAGEMENTS {
+            let Some(oldest) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            cache.entries.remove(&oldest);
+        }
+    }
+    cache.entries.insert(
+        key,
+        CachedEngagement {
+            stamp,
+            state: std::sync::Arc::new(state),
+            rendered_ledger,
+            last_used: tick,
+        },
+    );
+}
+
+fn cache_evict(session: &str, path: &std::path::Path) {
+    if let Ok(mut cache) = STATE_CACHE.lock() {
+        cache
+            .entries
+            .remove(&(session.to_string(), path.to_path_buf()));
+    }
+}
+
+/// Parse the checkpoint from disk: the pre-cache `read` body.
+/// Callers own existence checks and cache bookkeeping.
+fn read_uncached(session: &str, path: &std::path::Path) -> Result<EngagementRuntime> {
+    let mut state: EngagementRuntime = crate::storage::read_json(path)?;
     ensure!(
         state.version == 1 && state.research.session_id == session,
         "engagement checkpoint version or session mismatch"
@@ -431,33 +1581,154 @@ pub fn read(session: &str) -> Result<Option<EngagementRuntime>> {
     for candidate in &state.root_candidates {
         state.dedup.submit(candidate.clone());
     }
+    Ok(state)
+}
+
+pub fn read(session: &str) -> Result<Option<EngagementRuntime>> {
+    let path = path(session)?;
+    if !path.exists() {
+        cache_evict(session, &path);
+        return Ok(None);
+    }
+    if let Some(state) = cache_lookup(session, &path) {
+        return Ok(Some((*state).clone()));
+    }
+    // Store only if the file held still across the parse, so the
+    // stamp provably describes the bytes the state came from
+    // (including a `.bak` recovery repair, which settles before
+    // the second stat).
+    let stamp_before = file_stamp(&path);
+    let state = read_uncached(session, &path)?;
+    if stamp_before.is_some() && stamp_before == file_stamp(&path) {
+        cache_store(session, &path, stamp_before, state.clone(), None);
+    }
     Ok(Some(state))
+}
+
+/// Borrow the state for a small projection (policy, headers, guard
+/// flags) without cloning MB-scale collections the caller never
+/// touches. Same validation and miss behaviour as `read`; the
+/// projection runs outside every lock, so it may itself call
+/// `update` afterwards (it must not call back into this module
+/// from inside the closure while expecting a newer state — the
+/// snapshot is the one at entry, exactly like `read`).
+fn with_state_ref<T>(
+    session: &str,
+    project: impl FnOnce(&EngagementRuntime) -> T,
+) -> Result<Option<T>> {
+    let path = path(session)?;
+    if !path.exists() {
+        cache_evict(session, &path);
+        return Ok(None);
+    }
+    if let Some(state) = cache_lookup(session, &path) {
+        return Ok(Some(project(&state)));
+    }
+    let stamp_before = file_stamp(&path);
+    let state = read_uncached(session, &path)?;
+    let projected = project(&state);
+    if stamp_before.is_some() && stamp_before == file_stamp(&path) {
+        cache_store(session, &path, stamp_before, state, None);
+    }
+    Ok(Some(projected))
+}
+
+/// Whether a checkpoint exists, without parsing it. Callers that
+/// only gate an `update` on existence use this; the update itself
+/// still parses (or takes the cache) and surfaces corruption
+/// errors exactly as the old existence-`read` did, one step later.
+fn engagement_exists(session: &str) -> Result<bool> {
+    Ok(path(session)?.exists())
 }
 
 pub fn update<T>(session: &str, f: impl FnOnce(&mut EngagementRuntime) -> Result<T>) -> Result<T> {
     let _guard = TRANSACTION
         .lock()
         .map_err(|_| anyhow::anyhow!("engagement transaction poisoned"))?;
-    let mut state = read(session)?
-        .ok_or_else(|| anyhow::anyhow!("no engagement; start investigation first"))?;
+    let path = path(session)?;
+    let (mut state, cached_ledger) = match cache_take(session, &path) {
+        Some(taken) => taken,
+        None => {
+            if !path.exists() {
+                anyhow::bail!("no engagement; start investigation first");
+            }
+            (read_uncached(session, &path)?, None)
+        }
+    };
     state.archived_call_id_hashes.clear();
-    let ledger_before = state.research.render_findings_ledger();
+    let ledger_before = cached_ledger.unwrap_or_else(|| state.research.render_findings_ledger());
     let value = f(&mut state)?;
+    // Every mutation path (observe, investigation actions, authorize)
+    // funnels through this transaction, so the retention bounds are
+    // enforced here once instead of at each insertion site. Best-effort
+    // per collection: an archive failure keeps that collection whole
+    // (and warns) rather than failing the transaction or dropping
+    // evidence to save bytes.
+    compact_state_collections(session, &mut state, false);
     state
         .research
         .investigation
         .check_integrity()
         .map_err(anyhow::Error::msg)?;
-    crate::storage::write_json_fast(&path(session)?, &state)?;
-    flush_findings_ledger(session, &state, &ledger_before);
+    crate::storage::write_json_fast(&path, &state)?;
+    // Stamp before the findings flush: the stamp must describe
+    // the file this transaction wrote, not whatever a foreign
+    // writer may land during the flush.
+    let stamp = file_stamp(&path);
+    let rendered_after = state.research.render_findings_ledger();
+    flush_findings_ledger_rendered(session, &state, &ledger_before, None, Some(&rendered_after));
+    cache_store(session, &path, stamp, state, Some(rendered_after));
     Ok(value)
 }
 
 pub fn ensure_started(session: &str, objective: &str) -> Result<()> {
+    ensure_started_in(session, objective, None)
+}
+
+/// Ledger-only engagement for CTF-style tasks: the ledger, exchange/
+/// receipt recording, flag audit, and findings mirror all exist,
+/// without the hunt scaffold or scope ceremony. The engagement used
+/// to be gated `security && !ctf`, so CTF tasks — exactly the ones
+/// whose flags need provenance — ran with no ledger at all. Callers
+/// may invoke this regardless of CTF classification; it is
+/// idempotent and never downgrades an existing full engagement's
+/// state (it only marks the session ledger-only for surfaces that
+/// ask).
+pub fn ensure_ledger_only(
+    session: &str,
+    objective: &str,
+    working_dir: Option<&std::path::Path>,
+) -> Result<()> {
+    if let Ok(mut sessions) = LEDGER_ONLY_SESSIONS.lock() {
+        sessions.insert(session.to_string());
+    }
+    ensure_started_in(session, objective, working_dir)
+}
+
+/// `ensure_started` plus the session working-directory binding the
+/// findings.md mirror needs.
+pub fn ensure_started_in(
+    session: &str,
+    objective: &str,
+    working_dir: Option<&std::path::Path>,
+) -> Result<()> {
+    if let Some(working_dir) = working_dir {
+        register_working_dir(session, working_dir);
+    }
+    ensure_findings_heartbeat(session);
     let _guard = TRANSACTION
         .lock()
         .map_err(|_| anyhow::anyhow!("engagement transaction poisoned"))?;
-    if let Some(mut state) = read(session)? {
+    let path = path(session)?;
+    let stamp_before = file_stamp(&path);
+    // Take-or-parse like `update`: a failure below leaves no cache
+    // entry, so the next contact re-reads the disk state.
+    let existing = match cache_take(session, &path) {
+        Some((state, _)) => Some(state),
+        None if path.exists() => Some(read_uncached(session, &path)?),
+        None => None,
+    };
+    if let Some(mut state) = existing {
         // An operator scope installed for this session (run-mode env
         // declaration, CLI target) must reach the durable state even
         // when the engagement predates the install — otherwise the
@@ -478,9 +1749,38 @@ pub fn ensure_started(session: &str, objective: &str) -> Result<()> {
             state.scope_grant = Some(grant);
             changed = true;
         }
-        if changed {
-            crate::storage::write_json_fast(&path(session)?, &state)?;
+        // A resumed checkpoint written before these bounds existed (or
+        // grown past them between transactions) compacts on first
+        // contact, not only after the next mutation.
+        if compact_state_collections(session, &mut state, true) {
+            changed = true;
         }
+        // Coverage matrix planning is hunt-start work, not something
+        // the model must remember: seed every recorded surface
+        // against the shipped class universe on first contact (and
+        // repair engagements that started before planning existed).
+        // Ledger-only (CTF) sessions skip the hunt scaffold entirely.
+        if !is_ledger_only(session) && crate::operator_handoff::plan_coverage_matrix(&mut state) > 0
+        {
+            changed = true;
+        }
+        let stamp = if changed {
+            crate::storage::write_json_fast(&path, &state)?;
+            file_stamp(&path)
+        } else if stamp_before.is_some() && stamp_before == file_stamp(&path) {
+            // Unchanged state, file held still: the stamp provably
+            // describes the state being stored.
+            stamp_before
+        } else {
+            None
+        };
+        // Even with no state change, the cwd mirror may not exist yet
+        // (engagement predates the binding, or a fresh checkout).
+        // Passing the current render as the baseline skips the ledger
+        // rewrite; the mirror still repairs a missing/stale section.
+        let rendered = state.research.render_findings_ledger();
+        flush_findings_ledger_rendered(session, &state, &rendered, None, Some(&rendered));
+        cache_store(session, &path, stamp, state, Some(rendered));
         return Ok(());
     }
     let state = EngagementRuntime {
@@ -517,13 +1817,25 @@ pub fn ensure_started(session: &str, objective: &str) -> Result<()> {
         archived_receipts: 0,
         archived_call_id_hashes: Default::default(),
         unrecorded_network_calls: 0,
+        unrecorded_network: Vec::new(),
+        parked_details: BTreeMap::new(),
+        mutating_requests: BTreeMap::new(),
+        oob_listener_started_at: None,
+        oob_last_hit_at: None,
         last_operator_decision: None,
     };
-    crate::storage::write_json_fast(&path(session)?, &state)?;
+    let mut state = state;
+    if !is_ledger_only(session) {
+        crate::operator_handoff::plan_coverage_matrix(&mut state);
+    }
+    crate::storage::write_json_fast(&path, &state)?;
+    let stamp = file_stamp(&path);
     // The findings ledger exists from hunt start, not from whenever
     // the agent first remembers to write one: an empty render differs
     // from the empty baseline, so this always writes the initial file.
-    flush_findings_ledger(session, &state, "");
+    let rendered = state.research.render_findings_ledger();
+    flush_findings_ledger_rendered(session, &state, "", None, Some(&rendered));
+    cache_store(session, &path, stamp, state, Some(rendered));
     Ok(())
 }
 
@@ -549,19 +1861,23 @@ pub fn findings_ledger_path(session: &str) -> Result<PathBuf> {
 pub fn refresh_findings_ledger(session: &str, state: &EngagementRuntime) -> Result<bool> {
     let path = findings_ledger_path(session)?;
     let current = std::fs::read_to_string(&path).ok();
-    let rendered = state.research.render_findings_ledger();
+    let rendered = render_exported_ledger(state);
     if current.as_deref() == Some(rendered.as_str()) {
+        mirror_findings_with_exported_ledger(session, state, None, &rendered);
         return Ok(false);
     }
-    write_findings_ledger(state, &path)?;
+    write_findings_ledger(&path, &rendered)?;
+    mirror_findings_with_exported_ledger(session, state, None, &rendered);
     Ok(true)
 }
 
-/// Write the session's current findings ledger to `path`.
-fn write_findings_ledger(state: &EngagementRuntime, path: &std::path::Path) -> Result<()> {
+/// Write the already rendered+redacted findings ledger to `path`:
+/// exact registered/header secret values never reach disk, and the
+/// caller renders once for every destination.
+fn write_findings_ledger(path: &std::path::Path, exported_ledger: &str) -> Result<()> {
     crate::alphacode_security_core::research_session::write_private_atomic(
         path,
-        state.research.render_findings_ledger().as_bytes(),
+        exported_ledger.as_bytes(),
     )?;
     Ok(())
 }
@@ -579,15 +1895,122 @@ fn write_findings_ledger(state: &EngagementRuntime, path: &std::path::Path) -> R
 /// transaction — a failed export warns and the state write stands,
 /// because losing a finding from the durable state to save its
 /// human-readable rendering would invert the priorities.
-fn flush_findings_ledger(session: &str, state: &EngagementRuntime, rendered_before: &str) {
-    if state.research.render_findings_ledger() == rendered_before {
+fn flush_findings_ledger(
+    session: &str,
+    state: &EngagementRuntime,
+    rendered_before: &str,
+    reason: Option<&str>,
+) {
+    flush_findings_ledger_rendered(session, state, rendered_before, reason, None);
+}
+
+/// [`flush_findings_ledger`] with the current rendering supplied by
+/// a caller that already rendered it as its baseline (heartbeat,
+/// ensure-started): one render per flush, not two.
+fn flush_findings_ledger_rendered(
+    session: &str,
+    state: &EngagementRuntime,
+    rendered_before: &str,
+    reason: Option<&str>,
+    rendered_now: Option<&str>,
+) {
+    // Render once per flush: the change comparison, the hunt-dir
+    // ledger, and the cwd mirror all consume this rendering (the
+    // redacted form is likewise computed at most once, and only
+    // when something will actually be written or mirrored).
+    let rendered_owned;
+    let rendered_now = match rendered_now {
+        Some(rendered) => rendered,
+        None => {
+            rendered_owned = state.research.render_findings_ledger();
+            &rendered_owned
+        }
+    };
+    let ledger_changed = rendered_now != rendered_before;
+    let mut exported_ledger = None;
+    // The hunt-dir ledger only rewrites when its rendering changed;
+    // the cwd mirror is attempted on every flush (read-compare
+    // inside) so agent edits/agent-authored staleness in findings.md
+    // are repaired on the next recorded update, not never.
+    if ledger_changed {
+        let exported = redact_for_export(state, rendered_now);
+        let written =
+            findings_ledger_path(session).and_then(|path| write_findings_ledger(&path, &exported));
+        if let Err(error) = written {
+            crate::logging::warn(&format!("findings ledger export failed: {error}"));
+        }
+        exported_ledger = Some(exported);
+    }
+    // Mirror on every flush, but skip recomposing (render + redact)
+    // when the ledger is unchanged, no finalize reason is being
+    // recorded, and the file already carries a runtime section with
+    // no exact secret value in it. A missing section (agent deleted
+    // it, fresh checkout) or a newly registered secret forces repair.
+    // A resumed engagement that predates the handoff artifacts has
+    // no scope-request file yet; that absence also forces the flush
+    // so the artifact exists from first contact, not first mutation.
+    let handoff_missing = hunt_directory(session)
+        .map(|dir| !dir.join("operator-scope-request.json").exists())
+        .unwrap_or(false);
+    if reason.is_none() && !ledger_changed && !handoff_missing && mirror_is_current(session, state)
+    {
         return;
     }
-    let exported =
-        findings_ledger_path(session).and_then(|path| write_findings_ledger(state, &path));
-    if let Err(error) = exported {
-        crate::logging::warn(&format!("findings ledger export failed: {error}"));
+    let exported_ledger = exported_ledger.unwrap_or_else(|| redact_for_export(state, rendered_now));
+    mirror_findings_with_exported_ledger(session, state, reason, &exported_ledger);
+    // Operator handoff artifacts ride the same flush, gated on a
+    // ledger change or a finalize reason so an unchanged hunt does
+    // not re-render them on every transaction: the structured scope
+    // request (exact install commands), the watermarked submission
+    // report, and the decision request. Best-effort like the mirror:
+    // a failed artifact warns, the durable state stands.
+    if ledger_changed || reason.is_some() || handoff_missing {
+        if let Err(error) =
+            crate::operator_handoff::write_scope_request(session, state, &[], &[], None, None)
+        {
+            crate::logging::warn(&format!("operator scope request export failed: {error}"));
+        }
+        if !state.research.findings.is_empty() {
+            if let Err(error) = crate::operator_handoff::write_submission_report(session, state) {
+                crate::logging::warn(&format!("submission report export failed: {error}"));
+            }
+            if let Err(error) = crate::operator_handoff::write_decision_request(session, state) {
+                crate::logging::warn(&format!("operator decision request export failed: {error}"));
+            }
+        }
     }
+}
+
+/// Whether cwd findings.md already carries a runtime section free of
+/// exact secret values. A stamp hit (same length+mtime, same secret
+/// set as the last verified verdict) answers without reading the
+/// file; anything else falls back to the full read and re-stamps.
+fn mirror_is_current(session: &str, state: &EngagementRuntime) -> bool {
+    let Some(working_dir) = working_dir_for(session) else {
+        return true; // Nothing to mirror; do not recompose pointlessly.
+    };
+    let path = working_dir.join("findings.md");
+    let secrets = exact_secret_values(state);
+    if let Ok(metadata) = std::fs::metadata(&path)
+        && let Ok(stamps) = MIRROR_STAMPS.lock()
+        && let Some(stamp) = stamps.get(&(session.to_string(), path.clone()))
+        && stamp.len == metadata.len()
+        && stamp.modified == metadata.modified().ok()
+        && stamp.secrets_fingerprint == secrets_fingerprint(&secrets)
+        && stamp.corpus_fingerprint == corpus_fingerprint(state)
+    {
+        return stamp.current;
+    }
+    let Ok(existing) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    record_mirror_stamp(session, &path, state, &existing);
+    existing.contains(RUNTIME_SECTION_START)
+        && existing.contains(RUNTIME_SECTION_END)
+        && !secrets
+            .iter()
+            .any(|value| existing.contains(value.as_str()))
+        && agent_sections_clean(state, &existing)
 }
 pub fn hunt_phase(session: &str) -> Result<crate::alphacode_security_core::engagement::Engagement> {
     let root = hunt_directory(session)?;
@@ -1175,7 +2598,7 @@ pub fn refresh_hunt_queue(
             .collect();
         crate::alphacode_security_core::research_session::write_private_atomic(
             &hunt_directory(session)?.join("hypotheses.json"),
-            &serde_json::to_vec_pretty(&scored)?,
+            redact_for_export(state, &serde_json::to_string_pretty(&scored)?).as_bytes(),
         )?;
         // The operator's next-step decision rides alongside the ranked
         // queue so the live loop reads both on every refresh: which
@@ -1185,7 +2608,7 @@ pub fn refresh_hunt_queue(
         let decision = decide_hunt_step(state)?;
         crate::alphacode_security_core::research_session::write_private_atomic(
             &hunt_directory(session)?.join("operator_decision.json"),
-            &serde_json::to_vec_pretty(&decision)?,
+            redact_for_export(state, &serde_json::to_string_pretty(&decision)?).as_bytes(),
         )?;
         // Consume the decision, don't just file it (audit P6: the
         // JSON was write-only). Mirrored into state, it surfaces in
@@ -1293,7 +2716,10 @@ pub fn publish_hunt_phase(
             // The full decision bundle (adversarial review, arbitration
             // verdict, severity assessment) rides alongside the gate
             // booleans, whose file shape other phases parse back.
-            phase.write_artifact("decisions.json", &serde_json::to_vec_pretty(&decisions)?)?;
+            phase.write_artifact(
+                "decisions.json",
+                redact_for_export(state, &serde_json::to_string_pretty(&decisions)?).as_bytes(),
+            )?;
         }
         HuntPhase::Chain => {
             let mut records = Vec::new();
@@ -1325,7 +2751,21 @@ pub fn publish_hunt_phase(
         }
         HuntPhase::Report => {
             let gaps = std::fs::read_to_string(phase.root().join("gaps.md"))?;
-            let mut report = format!("# Engagement report\n\n{}\n\n", state.research.objective);
+            let decision = crate::operator_handoff::submission_decision(state);
+            let watermark = match decision["state"].as_str() {
+                Some("approved") => "> Operator decision: **approved**.\n\n".to_string(),
+                Some("rejected") => {
+                    "> **DO NOT SUBMIT — operator decision: rejected.**\n\n".to_string()
+                }
+                _ => format!(
+                    "> **DRAFT — OPERATOR DECISION PENDING — NOT SUBMISSION-READY.** {}\n\n",
+                    decision["operator_action"].as_str().unwrap_or_default()
+                ),
+            };
+            let mut report = format!(
+                "# Engagement report\n\n{watermark}{}\n\n",
+                state.research.objective
+            );
             for finding in &state.research.findings {
                 let decision = decide_hunt_finding(state, finding, Some(policy))?;
                 ensure!(
@@ -1412,6 +2852,7 @@ pub fn publish_hunt_phase(
                 ));
                 let mut per_finding = finding_report.render_adaptive();
                 per_finding.push_str(&review.render_markdown());
+                let per_finding = redact_for_export(state, &per_finding);
                 crate::alphacode_security_core::research_session::write_private_atomic(
                     &phase.root().join("findings").join(&id).join("report.md"),
                     per_finding.as_bytes(),
@@ -1430,6 +2871,7 @@ pub fn publish_hunt_phase(
                 )?;
             }
             report.push_str(&gaps);
+            let report = redact_for_export(state, &report);
             phase.write_artifact("report.md", report.as_bytes())?;
         }
         _ => {}
@@ -1456,7 +2898,9 @@ pub fn reserve_setup(session: &str, call: &str, input: &Value) -> Result<()> {
     {
         return Ok(());
     }
-    if read(session)?.is_none_or(|state| state.session_guard.is_none()) {
+    if with_state_ref(session, |state| state.session_guard.is_some())?
+        .is_none_or(|guarded| !guarded)
+    {
         return Ok(());
     }
     url.set_query(None);
@@ -1552,6 +2996,43 @@ fn append_archive_lines(session: &str, name: &str, lines: &[String]) -> Result<(
         }
     }
     let receipt_archive = name == "receipts-archive.jsonl";
+    // Large receipt drains must not perform one archive/index lookup per
+    // incoming ID. On a fresh archive that pattern still reopens and scans an
+    // ever-growing JSONL file for each line (quadratic I/O). For large batches,
+    // scan the existing source archive once for the IDs in this batch. Small
+    // appends retain the bucketed exact-ID lookup so ordinary recording remains
+    // proportional to the one or two receipt IDs involved.
+    const BATCH_DEDUP_THRESHOLD: usize = 128;
+    let mut batch_ids = std::collections::HashSet::new();
+    let existing_batch_ids = if receipt_archive && lines.len() > BATCH_DEDUP_THRESHOLD {
+        use std::io::BufRead as _;
+        let candidates: std::collections::HashSet<String> = lines
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|record| {
+                record
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        let mut existing = std::collections::HashSet::new();
+        let archive = std::fs::File::open(&path)?;
+        for line in std::io::BufReader::new(archive).lines() {
+            let line = line?;
+            let Ok(record) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if let Some(id) = record.get("call_id").and_then(Value::as_str)
+                && candidates.contains(id)
+            {
+                existing.insert(id.to_owned());
+            }
+        }
+        Some(existing)
+    } else {
+        None
+    };
     file.seek(SeekFrom::End(0))?;
     for line in lines {
         if receipt_archive
@@ -1561,9 +3042,17 @@ fn append_archive_lines(session: &str, name: &str, lines: &[String]) -> Result<(
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             })
-            && archived_receipt_exists(session, &id)?
         {
-            continue;
+            if !batch_ids.insert(id.clone()) {
+                continue;
+            }
+            if let Some(existing) = &existing_batch_ids {
+                if existing.contains(&id) {
+                    continue;
+                }
+            } else if archived_receipt_exists(session, &id)? {
+                continue;
+            }
         }
         file.write_all(line.as_bytes())?;
         file.write_all(b"\n")?;
@@ -1572,10 +3061,28 @@ fn append_archive_lines(session: &str, name: &str, lines: &[String]) -> Result<(
     Ok(())
 }
 
+/// One archive line's identity, parsed without building a `Value`
+/// tree for the whole record. Unknown fields are skipped; a line
+/// whose `call_id` is missing or not a string yields `None`/an
+/// error and is skipped, exactly as the old `Value` scan skipped it.
+#[derive(Deserialize)]
+struct ArchiveCallId {
+    #[serde(default)]
+    call_id: Option<String>,
+}
+
 /// Look up an exact receipt ID in the append-only archive's bucketed hash
 /// index. The bounded live state never treats a prefix/label as a receipt;
 /// bucket lookup preserves archived-ID refusal without rewriting all IDs into
 /// every engagement checkpoint.
+///
+/// When the index marker proves the index covers the archive's full
+/// current length, a bucket miss is authoritative: this runs on
+/// every tool call via `reserve`, and after the first drain every
+/// new call ID misses, so scanning+parsing the whole archive per
+/// miss was O(n²) over a long hunt. The archive scan below remains
+/// the fallback whenever completeness cannot be proven (marker
+/// missing/stale, torn tail, unreadable bucket).
 pub(crate) fn archived_receipt_exists(session: &str, receipt_id: &str) -> Result<bool> {
     if receipt_id.is_empty() {
         return Ok(false);
@@ -1588,30 +3095,41 @@ pub(crate) fn archived_receipt_exists(session: &str, receipt_id: &str) -> Result
     }
     let hash = call_id_hash(receipt_id);
     let index_dir = hunt_directory(session)?.join("receipt-index");
-    ensure_receipt_index(session, &index_dir)?;
+    let index_complete = ensure_receipt_index(session, &index_dir)?;
     let bucket = index_dir.join(format!("{}.jsonl", &hash[..2]));
     use std::io::BufRead as _;
+    let mut bucket_unreadable = false;
     match std::fs::File::open(&bucket) {
         Ok(file) => {
             for line in std::io::BufReader::new(file).lines() {
                 match line {
                     Ok(line) if line == hash => return Ok(true),
                     Ok(_) => {}
-                    Err(error) => crate::logging::warn(&format!(
-                        "Receipt index bucket contains an unreadable line for session {session}: {error}"
-                    )),
+                    Err(error) => {
+                        bucket_unreadable = true;
+                        crate::logging::warn(&format!(
+                            "Receipt index bucket contains an unreadable line for session {session}: {error}"
+                        ));
+                    }
                 }
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => crate::logging::warn(&format!(
-            "Receipt index bucket unreadable for session {session}: {error}; checking the archive"
-        )),
+        Err(error) => {
+            bucket_unreadable = true;
+            crate::logging::warn(&format!(
+                "Receipt index bucket unreadable for session {session}: {error}; checking the archive"
+            ));
+        }
+    }
+    if index_complete && !bucket_unreadable {
+        return Ok(false);
     }
 
     // The archive is authoritative. A missing, stale, or damaged side index
     // must not turn a real archived receipt into an "unknown" ID or permit an
-    // exact call ID to be replayed. This slower path runs only on an index miss.
+    // exact call ID to be replayed. This slower path runs only when the
+    // index cannot prove completeness.
     let archive = hunt_directory(session)?.join("receipts-archive.jsonl");
     let file = match std::fs::File::open(archive) {
         Ok(file) => file,
@@ -1620,10 +3138,10 @@ pub(crate) fn archived_receipt_exists(session: &str, receipt_id: &str) -> Result
     };
     for line in std::io::BufReader::new(file).lines() {
         let line = line?;
-        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+        let Ok(record) = serde_json::from_str::<ArchiveCallId>(&line) else {
             continue;
         };
-        if record.get("call_id").and_then(Value::as_str) != Some(receipt_id) {
+        if record.call_id.as_deref() != Some(receipt_id) {
             continue;
         }
         if let Err(error) = append_archive_lines(
@@ -1718,19 +3236,29 @@ pub(crate) fn archived_receipt(session: &str, receipt_id: &str) -> Result<Option
         return Ok(None);
     }
     use std::io::BufRead as _;
+    // Only the two fields this lookup needs; `receipt` stays a
+    // `Value` so a malformed receipt on the matching line errors
+    // exactly as the old full-record parse did, while non-matching
+    // lines never build a value tree.
+    #[derive(Deserialize)]
+    struct ArchivedReceiptLine {
+        #[serde(default)]
+        call_id: Option<String>,
+        #[serde(default)]
+        receipt: Option<Value>,
+    }
     let archive = hunt_directory(session)?.join("receipts-archive.jsonl");
     let file = std::fs::File::open(archive)?;
     for line in std::io::BufReader::new(file).lines() {
         let line = line?;
-        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+        let Ok(record) = serde_json::from_str::<ArchivedReceiptLine>(&line) else {
             continue;
         };
-        if record.get("call_id").and_then(Value::as_str) != Some(receipt_id) {
+        if record.call_id.as_deref() != Some(receipt_id) {
             continue;
         }
         return record
-            .get("receipt")
-            .cloned()
+            .receipt
             .map(serde_json::from_value)
             .transpose()
             .map_err(Into::into);
@@ -1738,46 +3266,125 @@ pub(crate) fn archived_receipt(session: &str, receipt_id: &str) -> Result<Option
     Ok(None)
 }
 
-/// Create a compact bucketed exact-ID index once for existing archives. The
-/// marker is written last, so an interrupted rebuild is safely repeated.
-fn ensure_receipt_index(session: &str, index_dir: &std::path::Path) -> Result<()> {
-    let marker = index_dir.join("complete");
-    if marker.is_file() {
-        return Ok(());
-    }
+/// Archive byte length the receipt index provably covers, from the
+/// `receipt-index/complete` marker (`v2 <len>`). `None` for a
+/// missing, legacy `v1`, or unparsable marker — all of which force
+/// a rebuild, since none of them proves what the index contains.
+fn receipt_index_covered_len(index_dir: &std::path::Path) -> Option<u64> {
+    let marker = std::fs::read_to_string(index_dir.join("complete")).ok()?;
+    marker
+        .trim()
+        .strip_prefix("v2 ")?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+fn write_receipt_index_marker(index_dir: &std::path::Path, covered_len: u64) -> Result<()> {
     std::fs::create_dir_all(index_dir)?;
-    let archive = hunt_directory(session)?.join("receipts-archive.jsonl");
-    match std::fs::File::open(archive) {
-        Ok(file) => {
-            use std::io::BufRead as _;
-            let mut buckets = BTreeMap::<String, Vec<String>>::new();
-            for line in std::io::BufReader::new(file).lines() {
-                let line = line?;
-                let Ok(record) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                if let Some(id) = record.get("call_id").and_then(Value::as_str) {
-                    let hash = call_id_hash(id);
-                    buckets.entry(hash[..2].to_string()).or_default().push(hash);
-                }
-            }
-            for (bucket, hashes) in buckets {
-                append_archive_lines(session, &format!("receipt-index/{bucket}.jsonl"), &hashes)?;
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    crate::alphacode_security_core::research_session::write_private_atomic(&marker, b"v1")?;
+    crate::alphacode_security_core::research_session::write_private_atomic(
+        &index_dir.join("complete"),
+        format!("v2 {covered_len}").as_bytes(),
+    )?;
     Ok(())
 }
 
+fn receipt_archive_len(session: &str) -> Result<u64> {
+    let archive = hunt_directory(session)?.join("receipts-archive.jsonl");
+    match std::fs::metadata(&archive) {
+        Ok(metadata) => Ok(metadata.len()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Index archive lines in `[start, archive_len)` into the buckets.
+/// Returns the offset just past the last complete (newline-
+/// terminated) line indexed: a torn final line from an interrupted
+/// append is left uncovered, so the marker never claims bytes the
+/// next append will truncate away.
+fn index_receipt_archive_range(session: &str, start: u64) -> Result<u64> {
+    use std::io::{BufRead as _, Seek as _, SeekFrom};
+    let archive = hunt_directory(session)?.join("receipts-archive.jsonl");
+    let mut file = match std::fs::File::open(&archive) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut buckets = BTreeMap::<String, Vec<String>>::new();
+    let mut covered_to = start;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 || !line.ends_with('\n') {
+            break; // EOF, or a torn final line left uncovered.
+        }
+        covered_to += line.len() as u64;
+        let Ok(record) = serde_json::from_str::<ArchiveCallId>(&line) else {
+            continue;
+        };
+        if let Some(id) = record.call_id {
+            let hash = call_id_hash(&id);
+            buckets.entry(hash[..2].to_string()).or_default().push(hash);
+        }
+    }
+    for (bucket, hashes) in buckets {
+        append_archive_lines(session, &format!("receipt-index/{bucket}.jsonl"), &hashes)?;
+    }
+    Ok(covered_to)
+}
+
+/// Bring the bucketed exact-ID index up to date with the archive and
+/// report whether it provably covers the archive's full current
+/// length (the completeness proof `archived_receipt_exists` needs
+/// to treat a bucket miss as authoritative).
+///
+/// - Marker covers the full length: nothing to do.
+/// - Marker covers a prefix: index only the appended tail.
+/// - Marker missing/legacy/invalid, or the archive shrank below the
+///   covered length: rebuild from scratch (buckets cleared first,
+///   so repeated rebuilds cannot accumulate duplicate hashes).
+///
+/// The marker is written last, so an interrupted rebuild or tail
+/// index is safely repeated; duplicate bucket hashes from a repeat
+/// are harmless.
+fn ensure_receipt_index(session: &str, index_dir: &std::path::Path) -> Result<bool> {
+    let archive_len = receipt_archive_len(session)?;
+    match receipt_index_covered_len(index_dir) {
+        Some(covered) if covered == archive_len => Ok(true),
+        Some(covered) if covered < archive_len => {
+            let covered_to = index_receipt_archive_range(session, covered)?;
+            write_receipt_index_marker(index_dir, covered_to)?;
+            Ok(covered_to == archive_len)
+        }
+        _ => {
+            std::fs::create_dir_all(index_dir)?;
+            if let Ok(entries) = std::fs::read_dir(index_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|ext| ext == "jsonl") {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+            let covered_to = index_receipt_archive_range(session, 0)?;
+            write_receipt_index_marker(index_dir, covered_to)?;
+            Ok(covered_to == archive_len)
+        }
+    }
+}
+
+/// Append drained IDs to the index buckets. The caller must have
+/// run `ensure_receipt_index` against the pre-append archive and
+/// updates the marker to the post-append archive length itself
+/// (see `drain_receipts`); ensuring again here would tail-index the
+/// just-appended lines and then duplicate every hash.
 fn append_receipt_index(session: &str, ids: &[String]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
-    let index_dir = hunt_directory(session)?.join("receipt-index");
-    ensure_receipt_index(session, &index_dir)?;
     let mut buckets = BTreeMap::<String, Vec<String>>::new();
     for id in ids {
         let hash = call_id_hash(id);
@@ -1958,6 +3565,20 @@ fn drain_receipts(session: &str, state: &mut EngagementRuntime) -> Result<usize>
         let _ = std::fs::remove_file(marker);
         return Err(error);
     }
+    // The index now covers the whole archive (pre-append prefix via
+    // ensure, this batch via append_receipt_index): record the new
+    // covered length so bucket misses stay authoritative. A failed
+    // marker write only leaves the stale prefix length behind, and
+    // the next ensure tail-indexes the difference — warn, don't
+    // fail a drain whose archive and index already committed.
+    match receipt_archive_len(session)
+        .and_then(|archive_len| write_receipt_index_marker(&index_dir, archive_len))
+    {
+        Ok(()) => {}
+        Err(error) => crate::logging::warn(&format!(
+            "receipt index marker update failed for session {session}: {error:#}"
+        )),
+    }
     for id in &drain_ids {
         state.calls.remove(id);
     }
@@ -1967,12 +3588,700 @@ fn drain_receipts(session: &str, state: &mut EngagementRuntime) -> Result<usize>
     Ok(drain_ids.len())
 }
 
+/// Retention bounds for the remaining engagement-state collections
+/// (audit C-6 residual). The checkpoint is rewritten whole on every
+/// transaction, so any collection that only grows makes journaling
+/// O(n) per call and O(n²) over a long hunt — the same write
+/// amplification `MAX_RETAINED_EXCHANGES` bounds for exchanges.
+///
+/// Every bound follows the exchanges/receipts pattern: past the cap,
+/// the excess drains to an append-only JSONL archive under the hunt
+/// directory and only then leaves state. Nothing is silently dropped:
+/// an archive or serialization failure keeps the collection whole and
+/// warns. Records a live gate still keys on are never drained, even
+/// when that leaves the collection above its cap (the same exception
+/// proof-referenced exchanges already have):
+///
+/// * proofs keyed by a live lead, a recorded finding, a root-cause
+///   candidate, or a retest stay — `finalize_finding`, `retest`,
+///   `record_root`, and the report phase all resolve proofs by key;
+/// * control records that are candidates (`control_bypassed` /
+///   `finding`), terminal `control_works` budget closures, and
+///   probe-convergence observations stay, as do converged probe
+///   streaks — draining any of those would reopen a closed question
+///   or a parked probe loop;
+/// * DNS rows that are takeover candidates or carry an edge status
+///   stay — they are the dangling-DNS evidence, not bulk inventory.
+///
+/// Draining triggers at cap + cap/4 (hysteresis) and drains back to
+/// the cap, so a re-mined bundle or re-ingested DNS batch that
+/// re-adds recently archived rows does not re-archive them on every
+/// call. Archived counts live in `hunt/archive-counts.json`, a small
+/// sidecar like the receipt index: new `EngagementRuntime` fields
+/// would break every struct literal across the tree (see the
+/// process-local registries note at the top of this file), and the
+/// archive files themselves remain the retrievable record.
+const MAX_RETAINED_PROOFS: usize = 500;
+const MAX_RETAINED_CONTROL_RECORDS: usize = 5_000;
+const MAX_RETAINED_PROBE_STREAKS: usize = 1_000;
+const MAX_RETAINED_CONTROL_SPEND: usize = 5_000;
+const MAX_RETAINED_DNS_OBSERVATIONS: usize = 2_000;
+/// Per-set bundle caps. The inventory is passive leads (route shapes,
+/// hosts, parameter names), and `summary` embeds it whole, so these
+/// bound both checkpoint size and summary tokens.
+const MAX_RETAINED_BUNDLE_ENDPOINTS: usize = 2_000;
+const MAX_RETAINED_BUNDLE_HOSTS: usize = 1_000;
+const MAX_RETAINED_BUNDLE_PARAMETERS: usize = 1_000;
+const MAX_RETAINED_BUNDLE_FEATURE_FLAGS: usize = 500;
+const MAX_RETAINED_BUNDLE_STATE_BEARING_VERBS: usize = 256;
+const MAX_RETAINED_BUNDLE_PLACEHOLDER_ROUTES: usize = 1_000;
+
+/// Length at which a collection capped at `cap` starts draining.
+fn retention_trigger(cap: usize) -> usize {
+    cap + (cap / 4).max(32)
+}
+
+/// Sidecar archive-counts cache entry: the sidecar stamp it was read at
+/// plus the parsed counts (empty object when the file is missing/unreadable).
+type ArchiveCountsCacheEntry = (Option<FileStamp>, Value);
+
+/// Archived-record counts per collection, from the sidecar marker.
+/// Missing or unreadable sidecar reads as empty: the JSONL archives
+/// are the record, this is only the visible count.
+static ARCHIVE_COUNTS_CACHE: LazyLock<Mutex<BTreeMap<String, ArchiveCountsCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn archive_counts(session: &str) -> Value {
+    let Ok(hunt) = hunt_directory(session) else {
+        return json!({});
+    };
+    let path = hunt.join("archive-counts.json");
+    // Cached behind the sidecar's file stamp: summary read and
+    // re-parsed this file on every call. A drain bumps the file
+    // (atomic write), so the stamp moves and the next read is
+    // fresh; a missing file caches as empty until it appears.
+    let stamp = file_stamp(&path);
+    if let Ok(cache) = ARCHIVE_COUNTS_CACHE.lock()
+        && let Some((cached_stamp, counts)) = cache.get(session)
+        && *cached_stamp == stamp
+    {
+        return counts.clone();
+    }
+    let counts = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    if let Ok(mut cache) = ARCHIVE_COUNTS_CACHE.lock() {
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(session.to_string(), (stamp, counts.clone()));
+    }
+    counts
+}
+
+fn bump_archive_count(session: &str, collection: &str, drained: usize) {
+    if drained == 0 {
+        return;
+    }
+    let mut counts = archive_counts(session);
+    let current = counts.get(collection).and_then(Value::as_u64).unwrap_or(0);
+    counts[collection] = json!(current.saturating_add(drained as u64));
+    let result = hunt_directory(session).and_then(|hunt| {
+        crate::alphacode_security_core::research_session::write_private_atomic(
+            &hunt.join("archive-counts.json"),
+            &serde_json::to_vec(&counts)?,
+        )
+        .map_err(anyhow::Error::from)
+    });
+    if let Err(error) = result {
+        crate::logging::warn(&format!(
+            "archive count marker update failed for session {session}: {error:#}"
+        ));
+    }
+}
+
+/// Append drained records to their archive and bump the count marker.
+/// Returns false (keeping the caller's collection whole) on failure.
+fn drain_to_archive(session: &str, archive_name: &str, collection: &str, lines: &[String]) -> bool {
+    if lines.is_empty() {
+        return false;
+    }
+    match append_archive_lines(session, archive_name, lines) {
+        Ok(()) => {
+            bump_archive_count(session, collection, lines.len());
+            true
+        }
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "{collection} archive failed, keeping all records in state: {error}"
+            ));
+            false
+        }
+    }
+}
+
+/// Enforce every retention bound. Returns whether anything drained.
+/// Each collection is independent and best-effort: one archive
+/// failure never blocks the others or the transaction.
+fn compact_state_collections(
+    session: &str,
+    state: &mut EngagementRuntime,
+    force_controls_check: bool,
+) -> bool {
+    let exchanges_before = state.archived_exchanges;
+    compact_exchanges(session, state);
+    let mut drained = state.archived_exchanges != exchanges_before;
+    drained |= compact_proofs(session, state);
+    drained |= compact_controls(session, state, force_controls_check);
+    drained |= compact_bundles(session, state);
+    drained |= compact_dns(session, state);
+    drained
+}
+
+/// Drain unreferenced proofs past the cap to `proofs-archive.jsonl`
+/// (one `{"key", "proof"}` line each; retrievable via
+/// [`archived_proof`]). Proof records carry no timestamp, so drain
+/// order is key order — deterministic, and only ever applied to
+/// proofs no live lead/finding/root-candidate/retest resolves by
+/// key, so the choice of victim cannot un-prove anything.
+fn compact_proofs(session: &str, state: &mut EngagementRuntime) -> bool {
+    if state.proofs.len() <= retention_trigger(MAX_RETAINED_PROOFS) {
+        return false;
+    }
+    let mut referenced: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    referenced.extend(
+        state
+            .research
+            .investigation
+            .leads()
+            .keys()
+            .map(String::as_str),
+    );
+    referenced.extend(state.research.findings.iter().map(|f| f.id.as_str()));
+    referenced.extend(state.root_candidates.iter().map(|c| c.finding_id.as_str()));
+    referenced.extend(state.retests.keys().map(String::as_str));
+    let excess = state.proofs.len() - MAX_RETAINED_PROOFS;
+    let drain_keys: Vec<String> = state
+        .proofs
+        .keys()
+        .filter(|key| !referenced.contains(key.as_str()))
+        .take(excess)
+        .cloned()
+        .collect();
+    let lines: Vec<String> = match drain_keys
+        .iter()
+        .map(|key| {
+            serde_json::to_string(&json!({"key": key, "proof": state.proofs[key]}))
+                .map_err(anyhow::Error::from)
+        })
+        .collect::<Result<_>>()
+    {
+        Ok(lines) => lines,
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "proof archive serialization failed, keeping all proofs in state: {error}"
+            ));
+            return false;
+        }
+    };
+    if !drain_to_archive(session, "proofs-archive.jsonl", "proofs", &lines) {
+        return false;
+    }
+    for key in &drain_keys {
+        state.proofs.remove(key);
+    }
+    true
+}
+
+/// Retrieve a drained proof by its state key from
+/// `proofs-archive.jsonl`. The last line for a key wins (a proof
+/// re-recorded and re-drained supersedes its earlier archive line).
+#[cfg(test)]
+pub(crate) fn archived_proof(session: &str, key: &str) -> Result<Option<ProofObject>> {
+    use std::io::BufRead as _;
+    let archive = hunt_directory(session)?.join("proofs-archive.jsonl");
+    let file = match std::fs::File::open(&archive) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut found = None;
+    for line in std::io::BufReader::new(file).lines() {
+        let Ok(record) = serde_json::from_str::<Value>(&line?) else {
+            continue;
+        };
+        if record.get("key").and_then(Value::as_str) == Some(key) {
+            found = record
+                .get("proof")
+                .and_then(|proof| serde_json::from_value(proof.clone()).ok());
+        }
+    }
+    Ok(found)
+}
+
+/// Drain control-ledger bulk past its caps to
+/// `controls-archive.jsonl`. `ControlLedger`'s maps are private with
+/// no drain API, so this round-trips through its serde form — the
+/// same representation the checkpoint persists — and only assigns
+/// the rebuilt ledger after the archive append succeeds. Eligible
+/// records are the weakest outcomes first (`invalid`, then
+/// `observation`), oldest timestamp first within each; candidates,
+/// `control_works` closures, and probe-convergence observations are
+/// never drained. Converged probe streaks are never drained;
+/// non-converged streaks drain lowest-streak first so the surfaces
+/// closest to convergence keep their budget. Spend entries drain
+/// with their record, plus spend-only entries past the spend cap.
+fn compact_controls(session: &str, state: &mut EngagementRuntime, force_check: bool) -> bool {
+    // Records are countable through the public API, but
+    // non-converged probe streaks and spend entries are not, so the
+    // gate is serialized size: below it no cap can be exceeded
+    // (1,250 streaks or 6,250 spend entries serialize well past it),
+    // and the checkpoint write already serializes this ledger whole
+    // on every transaction, so the check is proportional to work
+    // the transaction already does. A memo of the last no-drain
+    // shape keeps a ledger full of protected records from paying
+    // the round-trip on every call.
+    // Sampling: records are countable cheaply, but streaks/spend
+    // need the serialized form. Streaks only grow in `observe`,
+    // after `reserve` increments `tool_calls`, so checking the
+    // serialized size every 64 tool calls bounds overshoot without
+    // serializing the ledger on every transaction once it is large.
+    // Resume (`force_check`) and the records trigger always check.
+    if !force_check
+        && state.controls.len() <= retention_trigger(MAX_RETAINED_CONTROL_RECORDS)
+        && !state.ledger.tool_calls.is_multiple_of(64)
+    {
+        return false;
+    }
+    const CONTROLS_SERIALIZED_GATE: usize = 128 * 1024;
+    type NoDrainShape = (usize, usize, usize);
+    static NO_DRAIN_MEMO: LazyLock<Mutex<BTreeMap<String, NoDrainShape>>> =
+        LazyLock::new(|| Mutex::new(BTreeMap::new()));
+    let serialized = match serde_json::to_vec(&state.controls) {
+        Ok(serialized) => serialized,
+        Err(_) => return false,
+    };
+    if serialized.len() <= CONTROLS_SERIALIZED_GATE {
+        return false;
+    }
+    let shape = (
+        state.controls.len(),
+        state.controls.converged_surfaces().len(),
+        serialized.len(),
+    );
+    if NO_DRAIN_MEMO
+        .lock()
+        .is_ok_and(|memo| memo.get(session) == Some(&shape))
+    {
+        return false;
+    }
+    let mut ledger = match serde_json::from_slice::<Value>(&serialized) {
+        Ok(Value::Object(map)) => map,
+        Ok(_) | Err(_) => return false,
+    };
+    let mut lines: Vec<String> = Vec::new();
+
+    let spend_snapshot = ledger.get("spend").cloned().unwrap_or_else(|| json!({}));
+    if let Some(Value::Object(records)) = ledger.get_mut("records")
+        && records.len() > retention_trigger(MAX_RETAINED_CONTROL_RECORDS)
+    {
+        let mut eligible: Vec<(u8, String, String)> = records
+            .iter()
+            .filter_map(|(key, record)| {
+                let outcome = record.get("outcome").and_then(Value::as_str)?;
+                let class = record
+                    .get("control_class")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if class == crate::alphacode_security_core::control_ledger::PROBE_CONVERGENCE_CLASS
+                {
+                    return None;
+                }
+                let strength = match outcome {
+                    "invalid" => 0u8,
+                    "observation" => 1,
+                    // Candidates and control_works closures stay.
+                    _ => return None,
+                };
+                let timestamp = record
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                Some((strength, timestamp, key.clone()))
+            })
+            .collect();
+        eligible.sort();
+        let excess = records.len() - MAX_RETAINED_CONTROL_RECORDS;
+        let spend = &spend_snapshot;
+        for (_, _, key) in eligible.into_iter().take(excess) {
+            if let Some(record) = records.remove(&key) {
+                lines.push(
+                    json!({
+                        "kind": "record",
+                        "key": key,
+                        "record": record,
+                        "spend": spend.get(&key).cloned().unwrap_or(Value::Null),
+                    })
+                    .to_string(),
+                );
+            }
+        }
+    }
+    // Spend for drained records leaves with them (archived in the lines
+    // above); retained records keep their spend.
+    if !lines.is_empty()
+        && let Some(Value::Object(spend_map)) = ledger.get_mut("spend")
+    {
+        let drained_keys: std::collections::BTreeSet<String> = lines
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|line| line.get("key").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        spend_map.retain(|key, _| !drained_keys.contains(key));
+    }
+
+    if let Some(Value::Object(streaks)) = ledger.get_mut("probe_streaks")
+        && streaks.len() > retention_trigger(MAX_RETAINED_PROBE_STREAKS)
+    {
+        let mut eligible: Vec<(u64, u64, String)> = streaks
+            .iter()
+            .filter_map(|(surface, streak)| {
+                if streak.get("converged").and_then(Value::as_bool) == Some(true) {
+                    return None;
+                }
+                Some((
+                    streak
+                        .get("no_new_evidence_streak")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    streak.get("attempts").and_then(Value::as_u64).unwrap_or(0),
+                    surface.clone(),
+                ))
+            })
+            .collect();
+        eligible.sort();
+        let excess = streaks.len() - MAX_RETAINED_PROBE_STREAKS;
+        for (_, _, surface) in eligible.into_iter().take(excess) {
+            if let Some(streak) = streaks.remove(&surface) {
+                lines.push(
+                    json!({"kind": "probe_streak", "surface": surface, "streak": streak})
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let retained_records: std::collections::BTreeSet<String> = ledger
+        .get("records")
+        .and_then(Value::as_object)
+        .map(|records| records.keys().cloned().collect())
+        .unwrap_or_default();
+    if let Some(Value::Object(spend_map)) = ledger.get_mut("spend")
+        && spend_map.len() > retention_trigger(MAX_RETAINED_CONTROL_SPEND)
+    {
+        let excess = spend_map.len() - MAX_RETAINED_CONTROL_SPEND;
+        let drain_keys: Vec<String> = spend_map
+            .keys()
+            .filter(|key| !retained_records.contains(*key))
+            .take(excess)
+            .cloned()
+            .collect();
+        for key in drain_keys {
+            if let Some(spend) = spend_map.remove(&key) {
+                lines.push(json!({"kind": "spend", "key": key, "spend": spend}).to_string());
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        if let Ok(mut memo) = NO_DRAIN_MEMO.lock() {
+            memo.insert(session.to_string(), shape);
+        }
+        return false;
+    }
+    let rebuilt: crate::alphacode_security_core::control_ledger::ControlLedger =
+        match serde_json::from_value(Value::Object(ledger)) {
+            Ok(rebuilt) => rebuilt,
+            Err(error) => {
+                crate::logging::warn(&format!(
+                    "control ledger rebuild failed, keeping all records in state: {error}"
+                ));
+                return false;
+            }
+        };
+    if !drain_to_archive(session, "controls-archive.jsonl", "controls", &lines) {
+        return false;
+    }
+    state.controls = rebuilt;
+    true
+}
+
+/// Drain bundle-inventory sets past their per-set caps to
+/// `bundles-archive.jsonl` (one `{"field", "value"}` line each).
+/// Sets carry no recency, so the lexicographically last values drain
+/// and the retained prefix is deterministic; the archive plus the
+/// count marker in `summary` keep the full inventory accounted for.
+fn compact_bundles(session: &str, state: &mut EngagementRuntime) -> bool {
+    let fields: [(&str, &std::collections::BTreeSet<String>, usize); 6] = [
+        (
+            "endpoints",
+            &state.bundles.endpoints,
+            MAX_RETAINED_BUNDLE_ENDPOINTS,
+        ),
+        ("hosts", &state.bundles.hosts, MAX_RETAINED_BUNDLE_HOSTS),
+        (
+            "parameters",
+            &state.bundles.parameters,
+            MAX_RETAINED_BUNDLE_PARAMETERS,
+        ),
+        (
+            "feature_flags",
+            &state.bundles.feature_flags,
+            MAX_RETAINED_BUNDLE_FEATURE_FLAGS,
+        ),
+        (
+            "state_bearing_verbs",
+            &state.bundles.state_bearing_verbs,
+            MAX_RETAINED_BUNDLE_STATE_BEARING_VERBS,
+        ),
+        (
+            "placeholder_routes",
+            &state.bundles.placeholder_routes,
+            MAX_RETAINED_BUNDLE_PLACEHOLDER_ROUTES,
+        ),
+    ];
+    let mut drained: Vec<(&str, Vec<String>)> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    for (field, set, cap) in fields {
+        if set.len() <= retention_trigger(cap) {
+            continue;
+        }
+        let excess = set.len() - cap;
+        let values: Vec<String> = set.iter().rev().take(excess).cloned().collect();
+        for value in &values {
+            lines.push(json!({"field": field, "value": value}).to_string());
+        }
+        drained.push((field, values));
+    }
+    if !drain_to_archive(session, "bundles-archive.jsonl", "bundles", &lines) {
+        return false;
+    }
+    for (field, values) in drained {
+        let set = match field {
+            "endpoints" => &mut state.bundles.endpoints,
+            "hosts" => &mut state.bundles.hosts,
+            "parameters" => &mut state.bundles.parameters,
+            "feature_flags" => &mut state.bundles.feature_flags,
+            "state_bearing_verbs" => &mut state.bundles.state_bearing_verbs,
+            _ => &mut state.bundles.placeholder_routes,
+        };
+        for value in values {
+            set.remove(&value);
+        }
+    }
+    true
+}
+
+/// Drain oldest DNS observations past the cap to
+/// `dns-archive.jsonl`. Vec order is insertion order (ingest updates
+/// a known host in place), so the front is the oldest. Takeover
+/// candidates and edge-status rows are protected evidence and stay
+/// even above the cap.
+fn compact_dns(session: &str, state: &mut EngagementRuntime) -> bool {
+    if state.dns.len() <= retention_trigger(MAX_RETAINED_DNS_OBSERVATIONS) {
+        return false;
+    }
+    let candidate_hosts: std::collections::BTreeSet<String> =
+        crate::alphacode_security_core::dns_watch::candidates(&state.dns)
+            .into_iter()
+            .map(|candidate| candidate.host.to_ascii_lowercase())
+            .collect();
+    let excess = state.dns.len() - MAX_RETAINED_DNS_OBSERVATIONS;
+    let mut drain_indexes: Vec<usize> = Vec::new();
+    for (index, row) in state.dns.iter().enumerate() {
+        if drain_indexes.len() >= excess {
+            break;
+        }
+        if row.edge_status.is_none() && !candidate_hosts.contains(&row.host.to_ascii_lowercase()) {
+            drain_indexes.push(index);
+        }
+    }
+    let lines: Vec<String> = match drain_indexes
+        .iter()
+        .map(|index| serde_json::to_string(&state.dns[*index]).map_err(anyhow::Error::from))
+        .collect::<Result<_>>()
+    {
+        Ok(lines) => lines,
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "dns archive serialization failed, keeping all observations in state: {error}"
+            ));
+            return false;
+        }
+    };
+    if !drain_to_archive(session, "dns-archive.jsonl", "dns", &lines) {
+        return false;
+    }
+    let drained: std::collections::BTreeSet<usize> = drain_indexes.into_iter().collect();
+    let mut index = 0usize;
+    state.dns.retain(|_| {
+        let keep = !drained.contains(&index);
+        index += 1;
+        keep
+    });
+    true
+}
+
+/// Retrieve a drained DNS observation by host from
+/// `dns-archive.jsonl` (last line for the host wins).
+#[cfg(test)]
+pub(crate) fn archived_dns_observation(
+    session: &str,
+    host: &str,
+) -> Result<Option<crate::alphacode_security_core::dns_watch::DnsObservation>> {
+    use std::io::BufRead as _;
+    let archive = hunt_directory(session)?.join("dns-archive.jsonl");
+    let file = match std::fs::File::open(&archive) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut found = None;
+    for line in std::io::BufReader::new(file).lines() {
+        let Ok(row) = serde_json::from_str::<
+            crate::alphacode_security_core::dns_watch::DnsObservation,
+        >(&line?) else {
+            continue;
+        };
+        if row.host.eq_ignore_ascii_case(host) {
+            found = Some(row);
+        }
+    }
+    Ok(found)
+}
+
 /// Guarded sessions cannot bypass hypothesis dispatch with direct HTTP calls.
 pub fn authorize_guarded_call(session: &str, call: &str, tool: &str, input: &Value) -> Result<()> {
-    let Some(state) = read(session)? else {
+    // Probe-loop convergence stop, guarded or not: a credential
+    // surface that exhausted its no-new-evidence budget refuses
+    // further submits until its reopen condition is met. The
+    // reopen is mechanical, not prose — a lead for this host that
+    // was Blocked and reopened on fresh evidence (the investigation
+    // reopen gate requires previously unassociated evidence) clears
+    // the convergence and unparks. Anything else is the same loop
+    // asking for another cycle.
+    let surfaces: Vec<String> = match tool {
+        "httpflow" | "http" | "webfetch" => input["url"]
+            .as_str()
+            .and_then(|url| {
+                credential_probe_surface(input["method"].as_str().unwrap_or("GET"), url)
+            })
+            .into_iter()
+            .collect(),
+        "bash" => input
+            .get("command")
+            .and_then(Value::as_str)
+            .map(|command| {
+                crate::tool::scope::shell_http_invocations(command)
+                    .into_iter()
+                    .filter_map(|invocation| {
+                        credential_probe_surface(&invocation.method, &invocation.url)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    // Project only what the checks below consume — converged
+    // surfaces with their reopened leads, guard presence, and
+    // whether this call carries a dispatched hypothesis id — so a
+    // per-tool-call check never clones the whole checkpoint. The
+    // snapshot semantics match the old full `read`: the
+    // convergence-clearing `update`s below do not change the guard
+    // or in-flight verdicts taken here.
+    let Some((converged, guarded, dispatched)) = with_state_ref(session, |state| {
+        use crate::alphacode_security_core::investigation::InvestigationStatus;
+        let converged: Vec<(String, u32, u32, Vec<String>)> = surfaces
+            .iter()
+            .filter_map(|surface| {
+                let streak = state.controls.probe_streak(surface)?;
+                if !streak.converged {
+                    return None;
+                }
+                let host = surface
+                    .split_once(' ')
+                    .and_then(|(_, url)| url::Url::parse(url).ok())
+                    .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+                    .unwrap_or_default();
+                let reopened: Vec<String> = state
+                    .research
+                    .investigation
+                    .leads()
+                    .values()
+                    .filter(|lead| {
+                        matches!(
+                            lead.status,
+                            InvestigationStatus::Hypothesized | InvestigationStatus::Investigating
+                        ) && lead
+                            .history
+                            .iter()
+                            .any(|step| step.from == InvestigationStatus::Blocked)
+                            && url::Url::parse(&lead.asset)
+                                .ok()
+                                .and_then(|asset| asset.host_str().map(str::to_ascii_lowercase))
+                                .is_some_and(|asset_host| asset_host == host)
+                    })
+                    .map(|lead| lead.id.clone())
+                    .collect();
+                Some((
+                    surface.clone(),
+                    streak.attempts,
+                    streak.no_new_evidence_streak,
+                    reopened,
+                ))
+            })
+            .collect();
+        let dispatched = state.in_flight.values().any(|experiment| {
+            call == experiment
+                || [
+                    ":before:canary:0",
+                    ":before:canary:1",
+                    ":before:refresh",
+                    ":after:canary:0",
+                    ":after:canary:1",
+                    ":after:refresh",
+                ]
+                .iter()
+                .any(|suffix| call == format!("{experiment}{suffix}"))
+        });
+        (converged, state.session_guard.is_some(), dispatched)
+    })?
+    else {
         return Ok(());
     };
-    if state.session_guard.is_some() && tool == "browser" {
+    for (surface, attempts, no_new_evidence_streak, reopened) in converged {
+        if reopened.is_empty() {
+            return Err(anyhow::anyhow!(
+                "probe loop converged on {surface}: {attempts} attempts, last \
+                 {no_new_evidence_streak} returned no new evidence, so further submits are \
+                 refused. Record the lead as blocked with its prerequisite (an \
+                 operator-supplied fixture that can complete this credential step) and \
+                 reopen it on fresh evidence when that fixture is in hand; resubmitting \
+                 codes is not evidence."
+            ));
+        }
+        update(session, |state| {
+            state.controls.clear_probe_convergence(&surface);
+            for id in &reopened {
+                unpark_lead(state, id);
+            }
+            Ok(())
+        })?;
+    }
+    if guarded && tool == "browser" {
         ensure!(
             matches!(
                 input["human_gate"].as_str(),
@@ -1996,7 +4305,7 @@ pub fn authorize_guarded_call(session: &str, call: &str, tool: &str, input: &Val
             "general scripts and protocol commands are quarantined in guarded hunting"
         );
     }
-    if state.session_guard.is_none() {
+    if !guarded {
         return Ok(());
     }
     // Hypothesis discipline covers every direct-HTTP path, not only
@@ -2015,17 +4324,7 @@ pub fn authorize_guarded_call(session: &str, call: &str, tool: &str, input: &Val
         return Ok(());
     }
     ensure!(
-        state.in_flight.values().any(|experiment| call == experiment
-            || [
-                ":before:canary:0",
-                ":before:canary:1",
-                ":before:refresh",
-                ":after:canary:0",
-                ":after:canary:1",
-                ":after:refresh"
-            ]
-            .iter()
-            .any(|suffix| call == format!("{experiment}{suffix}"))),
+        dispatched,
         "guarded engagement HTTP requests must carry a dispatched hypothesis id; use investigation execute"
     );
     Ok(())
@@ -2033,7 +4332,7 @@ pub fn authorize_guarded_call(session: &str, call: &str, tool: &str, input: &Val
 
 /// Reserve before side effects. An interrupted receipt stays indeterminate on resume.
 pub fn reserve(session: &str, call: &str, tool: &str) -> Result<bool> {
-    if tool == "investigation" || read(session)?.is_none() {
+    if tool == "investigation" || !engagement_exists(session)? {
         return Ok(false);
     }
     update(session, |state| {
@@ -2071,12 +4370,16 @@ pub fn reserve(session: &str, call: &str, tool: &str) -> Result<bool> {
 
 pub fn restore_scope(session: &str) -> Result<()> {
     if crate::tool::scope::session_scope_policy(session).is_none()
-        && let Some(state) = read(session)?
-        && let Some(policy) = state.policy
+        && let Some(Some((policy, grant))) = with_state_ref(session, |state| {
+            state
+                .policy
+                .clone()
+                .map(|policy| (policy, state.scope_grant.clone()))
+        })?
     {
         // Restore the grant record with the policy, so a resumed
         // hunt's findings still name who authorized the scope.
-        match state.scope_grant {
+        match grant {
             Some(grant) => crate::tool::scope::set_session_scope_with_grant(session, policy, grant),
             None => crate::tool::scope::set_session_scope(session, Some(policy)),
         }
@@ -2107,12 +4410,14 @@ fn shell_output_status(output: &str) -> Option<u16> {
 
 /// Exchanges recorded from one tool call's output, across every
 /// path a hunt actually uses — httpflow (including race batches),
-/// the raw `http` tool, and bash curl/wget (audit P4: the evidence
+/// the raw `http` tool, the typed `probe` tool, webfetch, browser
+/// session fetch/navigation,
+/// and bash curl/wget (audit P4: the evidence
 /// layer was blind to bash+curl, darkening every gate keyed on
 /// exchanges). Bash exchanges are provenance-marked
 /// `bash:curl`/`bash:wget` and lower-fidelity: status 0 means the
 /// output carried no status line, never an assumed 200.
-fn exchanges_from_call(tool: &str, input: &Value, output: &str) -> Vec<HttpExchange> {
+pub(crate) fn exchanges_from_call(tool: &str, input: &Value, output: &str) -> Vec<HttpExchange> {
     match tool {
         "httpflow" => {
             if input["action"].as_str() == Some("race") {
@@ -2123,6 +4428,9 @@ fn exchanges_from_call(tool: &str, input: &Value, output: &str) -> Vec<HttpExcha
                 .collect()
         }
         "http" => raw_http_exchange(input, output).into_iter().collect(),
+        "probe" => probe_exchanges(input, output),
+        "webfetch" => webfetch_exchange(input, output).into_iter().collect(),
+        "browser" => browser_exchange(input, output).into_iter().collect(),
         "bash" => {
             let Some(command) = input.get("command").and_then(Value::as_str) else {
                 return Vec::new();
@@ -2148,6 +4456,1087 @@ fn exchanges_from_call(tool: &str, input: &Value, output: &str) -> Vec<HttpExcha
                 .collect()
         }
         _ => Vec::new(),
+    }
+}
+
+/// URL argument under the spellings network tools accept.
+fn input_url(input: &Value) -> Option<String> {
+    ["url", "uri", "target", "href"]
+        .iter()
+        .find_map(|key| input.get(key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string)
+}
+
+/// Request header *names* from an input `headers` object or
+/// `[name, value]` pairs. Values are credentials, never retained.
+fn input_header_names(input: &Value) -> Vec<String> {
+    let mut names: Vec<String> = match &input["headers"] {
+        Value::Object(map) => map.keys().cloned().collect(),
+        Value::Array(pairs) => pairs
+            .iter()
+            .filter_map(|pair| pair.get(0).and_then(Value::as_str))
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+    names = names
+        .iter()
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn input_method(input: &Value) -> String {
+    input["method"]
+        .as_str()
+        .unwrap_or("GET")
+        .trim()
+        .to_ascii_uppercase()
+}
+
+fn input_body_text(input: &Value) -> Option<String> {
+    match &input["body"] {
+        Value::String(body) if !body.is_empty() => Some(body.clone()),
+        Value::Null => None,
+        other => Some(other.to_string()),
+    }
+}
+
+/// Host + query-free target for an unrecorded-call row. Query,
+/// fragment and userinfo are dropped: they carry tokens, and the
+/// row's job is naming what is missing, not reproducing the call.
+fn target_parts(url: &str) -> (Option<String>, Option<String>) {
+    match url::Url::parse(url) {
+        Ok(parsed) => {
+            let host = parsed.host_str().map(str::to_ascii_lowercase);
+            let target = host.as_ref().map(|host| {
+                let port = parsed
+                    .port()
+                    .map(|port| format!(":{port}"))
+                    .unwrap_or_default();
+                format!("{}://{host}{port}{}", parsed.scheme(), parsed.path())
+            });
+            (host, target)
+        }
+        Err(_) => (None, None),
+    }
+}
+
+/// First literal http(s) URL in free text (interpreter code, a
+/// browser eval script, scanner arguments), host + target only.
+fn literal_url_parts(text: &str) -> (Option<String>, Option<String>) {
+    for marker in ["https://", "http://"] {
+        if let Some(start) = text.find(marker) {
+            let rest = &text[start..];
+            let end = rest
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | ']' | '}' | '<' | ',')
+                })
+                .unwrap_or(rest.len());
+            return target_parts(&rest[..end]);
+        }
+    }
+    (None, None)
+}
+
+/// Record one unrecorded network call: counter plus the bounded
+/// named list. The call receipt already anchors provenance
+/// (tool, output hash, completion time) by `call_id`.
+pub(crate) fn record_unrecorded(
+    state: &mut EngagementRuntime,
+    call: &str,
+    tool: &str,
+    host: Option<String>,
+    target: Option<String>,
+    reason: &str,
+) {
+    state.unrecorded_network_calls = state.unrecorded_network_calls.saturating_add(1);
+    state.unrecorded_network.push(UnrecordedNetworkCall {
+        call_id: call.to_string(),
+        tool: tool.to_string(),
+        host,
+        target,
+        at: chrono::Utc::now().to_rfc3339(),
+        reason: reason.to_string(),
+    });
+    if state.unrecorded_network.len() > MAX_UNRECORDED_NETWORK_DETAIL {
+        let excess = state.unrecorded_network.len() - MAX_UNRECORDED_NETWORK_DETAIL;
+        state.unrecorded_network.drain(..excess);
+    }
+}
+
+/// Scanner/recon binaries whose per-request traffic cannot be
+/// reconstructed as exchanges from their output. Their output is
+/// held as the call receipt (synthetic receipt: tool + output
+/// hash + time) and any URLs in it are discovered as assets, but
+/// the requests themselves are unrecorded — named, not silent.
+/// `dnsx` is excluded: its output is ingested into DNS state.
+/// Search/gmail-style tools are excluded: they contact a service,
+/// not the target, so they are not target evidence.
+const SCANNER_EVIDENCE_TOOLS: &[&str] = &[
+    "subfinder",
+    "amass",
+    "assetfinder",
+    "httpx",
+    "httprobe",
+    "katana",
+    "gau",
+    "waybackurls",
+    "feroxbuster",
+    "gospider",
+    "nuclei",
+    "nikto",
+    "dalfox",
+    "corsy",
+    "crlfuzz",
+    "sqlmap",
+    "gobuster",
+    "ffuf",
+    "naabu",
+    "nmap",
+    "meg",
+    "hakrawler",
+    "cariddi",
+    "kxss",
+    "qsreplace",
+    "gf",
+    "recon_js",
+    "ctf_web_recon",
+    "scrapling",
+];
+
+/// Whether a bash command runs an interpreter over a script file
+/// or inline code naming a literal URL — network activity the
+/// curl/wget parser cannot turn into an exchange. A bare local
+/// script (`python3 solve.py`, no URL) is not counted: it may
+/// never touch the network, and its flag captures already enter
+/// via synthetic receipts.
+fn bash_script_network_target(command: &str) -> Option<(Option<String>, Option<String>)> {
+    let lower = command.to_ascii_lowercase();
+    let interpreter = ["python", "node", "perl", "ruby", "php", "deno", "bun"]
+        .iter()
+        .any(|name| {
+            lower
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-')
+                .any(|word| {
+                    word == *name
+                        || word.starts_with(&format!("{name}3"))
+                        || word == format!("{name}.exe")
+                })
+        });
+    if !interpreter {
+        return None;
+    }
+    let (host, target) = literal_url_parts(command);
+    host.map(|host| (Some(host), target))
+}
+
+/// Classify a finished call whose exchanges came back empty:
+/// `Some((host, target, reason))` when network activity happened
+/// (or may have, on failure) without reaching the ledger, `None`
+/// when the call was local/offline/cached. This is the coverage
+/// audit in one place — every network path either records an
+/// exchange in `exchanges_from_call` or is named here.
+pub(crate) fn unrecorded_classification(
+    tool: &str,
+    input: &Value,
+    output: &str,
+    failed: bool,
+) -> Option<(Option<String>, Option<String>, String)> {
+    let url_parts = || {
+        input_url(input)
+            .map(|url| target_parts(&url))
+            .unwrap_or((None, None))
+    };
+    match tool {
+        "bash" => {
+            let command = input.get("command").and_then(Value::as_str)?;
+            if crate::tool::scope::shell_runs_network_program(command) {
+                let (host, target) = literal_url_parts(command);
+                let reason = if failed {
+                    "bash network program failed; request outcome indeterminate and no exchange was recorded"
+                } else if host.is_some() {
+                    "bash network program (scanner/interpreter/dynamic request) produced no recordable exchange; output held as call receipt only"
+                } else {
+                    "bash network program with no statically-known destination (dynamic target, scanner list file, or interpreter code); no exchange could be recorded"
+                };
+                Some((host, target, reason.to_string()))
+            } else if let Some((host, target)) = bash_script_network_target(command) {
+                Some((
+                    host,
+                    target,
+                    "interpreter script naming a literal target produced no recordable exchange; output held as call receipt only"
+                        .to_string(),
+                ))
+            } else {
+                None
+            }
+        }
+        "httpflow" => {
+            // Offline/session-local actions send nothing.
+            match input["action"].as_str() {
+                Some(
+                    "compare_preview" | "clear_session" | "show_cookies" | "set_auth"
+                    | "import_cookies",
+                ) => None,
+                _ => {
+                    let (host, target) = url_parts();
+                    Some((
+                        host,
+                        target,
+                        if failed {
+                            "httpflow call failed; request outcome indeterminate and no exchange was recorded"
+                        } else {
+                            "httpflow response could not be parsed into an exchange (compare_actors/get_csrf shapes); output held as call receipt only"
+                        }
+                        .to_string(),
+                    ))
+                }
+            }
+        }
+        "probe" => {
+            let (host, target) = url_parts();
+            Some((
+                host,
+                target,
+                if failed {
+                    "probe call failed; request outcome indeterminate and no exchange was recorded"
+                } else {
+                    "probe output could not be parsed into exchanges; output held as call receipt only"
+                }
+                .to_string(),
+            ))
+        }
+        "http" | "webfetch" => {
+            // webfetch answers a known-dead GET from its run cache:
+            // no request was sent, so nothing is unrecorded.
+            if tool == "webfetch" && output.contains("answered from the run cache") {
+                return None;
+            }
+            let (host, target) = url_parts();
+            Some((
+                host,
+                target,
+                if failed {
+                    "direct HTTP call failed; request outcome indeterminate and no exchange was recorded"
+                } else {
+                    "direct HTTP response could not be parsed into an exchange; output held as call receipt only"
+                }
+                .to_string(),
+            ))
+        }
+        "browser" => {
+            let action =
+                crate::tool::normalize_browser_action(input["action"].as_str().unwrap_or(""));
+            match action {
+                "fetch" => {
+                    let (host, target) = url_parts();
+                    Some((
+                        host,
+                        target,
+                        if failed {
+                            "browser session fetch failed; request outcome indeterminate and no exchange was recorded"
+                        } else {
+                            "browser session fetch response could not be parsed into an exchange; output held as call receipt only"
+                        }
+                        .to_string(),
+                    ))
+                }
+                "eval" => {
+                    // Hand-written fetch/XHR in page script: the
+                    // request happened inside the page and no
+                    // transcript exists. Named so the gap is
+                    // visible; action='fetch' records properly.
+                    let script = input["script"].as_str().unwrap_or("");
+                    let lower = script.to_ascii_lowercase();
+                    if lower.contains("fetch(")
+                        || lower.contains("xmlhttprequest")
+                        || lower.contains("navigator.sendbeacon")
+                    {
+                        let (host, target) = literal_url_parts(script);
+                        Some((
+                            host,
+                            target,
+                            "browser eval issued its own fetch/XHR; no exchange transcript exists (use browser action='fetch' for recorded session requests)"
+                                .to_string(),
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                "open" => {
+                    // A navigation that produced no recordable
+                    // exchange (no URL in input/output).
+                    let (host, target) = url_parts();
+                    host.map(|host| {
+                        (
+                            Some(host),
+                            target,
+                            "browser navigation produced no recordable exchange".to_string(),
+                        )
+                    })
+                }
+                // Click/type/press/screenshot/etc. are interactions,
+                // not direct network calls; any requests the page
+                // makes in response are not attributable here.
+                _ => None,
+            }
+        }
+        _ if SCANNER_EVIDENCE_TOOLS.contains(&tool) => {
+            let (host, target) = match url_parts() {
+                (Some(host), target) => (Some(host), target),
+                _ => literal_url_parts(&input.to_string()),
+            };
+            Some((
+                host,
+                target,
+                if failed {
+                    "scanner/recon binary failed; its requests (if any) are unrecorded and the outcome is indeterminate"
+                } else {
+                    "scanner/recon binary: per-request exchanges are not captured; output held as call receipt (synthetic receipt) and discovered URLs entered as assets"
+                }
+                .to_string(),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Typed-probe exchanges: the tool returns structured JSON whose
+/// `exchanges[]` already carries method/url/status/headers/body
+/// preview per request, so recording is a faithful transcription
+/// (Set-Cookie values arrive redacted from the tool). Provenance is
+/// `probe:<action>`; a transport-failed probe request keeps its
+/// status 0 rather than inventing a response.
+fn probe_exchanges(input: &Value, output: &str) -> Vec<HttpExchange> {
+    let Ok(parsed) = serde_json::from_str::<Value>(output.trim()) else {
+        return Vec::new();
+    };
+    let action = parsed["action"]
+        .as_str()
+        .or_else(|| input["action"].as_str())
+        .unwrap_or("unknown")
+        .trim()
+        .to_ascii_lowercase();
+    let Some(exchanges) = parsed["exchanges"].as_array() else {
+        return Vec::new();
+    };
+    exchanges
+        .iter()
+        .filter_map(|exchange| {
+            let url = exchange["url"].as_str()?.to_string();
+            if url::Url::parse(&url).is_err() {
+                return None;
+            }
+            let headers = exchange["response_headers"]
+                .as_array()
+                .map(|pairs| {
+                    pairs
+                        .iter()
+                        .filter_map(|pair| {
+                            Some((
+                                pair.get(0)?.as_str()?.to_ascii_lowercase(),
+                                pair.get(1)?.as_str()?.to_string(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let request_header_names = exchange["request_header_names"]
+                .as_array()
+                .map(|names| {
+                    names
+                        .iter()
+                        .filter_map(|name| name.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(HttpExchange {
+                method: exchange["method"]
+                    .as_str()
+                    .unwrap_or("GET")
+                    .to_ascii_uppercase(),
+                url,
+                // The one probe that sends a body is the fixed
+                // introspection query; reconstruct it exactly rather
+                // than leaving the POST unexplained.
+                request_body: (action == "graphql_introspect")
+                    .then(|| "{\"query\":\"{__schema{queryType{name}}}\"}".to_string()),
+                status: exchange["status"]
+                    .as_u64()
+                    .and_then(|code| u16::try_from(code).ok())
+                    .filter(|code| *code == 0 || (100..600).contains(code))
+                    .unwrap_or(0),
+                response_headers: headers,
+                response_body: exchange["body_preview"]
+                    .as_str()
+                    .filter(|body| !body.trim().is_empty())
+                    .map(|body| body.chars().take(8192).collect()),
+                source_tool: format!("probe:{action}"),
+                request_header_names,
+            })
+        })
+        .collect()
+}
+
+/// webfetch exchange from its rendered output: `Fetched <url>
+/// (<size>KB, <lines> lines)` plus an `HTTP <status>` line only
+/// for error statuses. A missing status line records status 0
+/// (unknown), never an assumed 200 — same rule as bash+curl.
+/// The run-cache answer sends no request and records nothing.
+fn webfetch_exchange(input: &Value, output: &str) -> Option<HttpExchange> {
+    if output.contains("answered from the run cache") {
+        return None;
+    }
+    let first = output.lines().next()?;
+    let rest = first.strip_prefix("Fetched ")?;
+    let url = rest.split(" (").next()?.trim().to_string();
+    if url::Url::parse(&url).is_err() {
+        return None;
+    }
+    let status = output
+        .lines()
+        .take(6)
+        .find_map(|line| {
+            line.strip_prefix("HTTP ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|code| code.parse::<u16>().ok())
+        })
+        .filter(|code| (100..600).contains(code))
+        .unwrap_or(0);
+    let body = output
+        .split_once("\n\n")
+        .map(|(_, body)| body.chars().take(8192).collect::<String>())
+        .filter(|body| !body.trim().is_empty());
+    Some(HttpExchange {
+        method: input_method(input),
+        url,
+        request_body: input_body_text(input),
+        status,
+        response_headers: Vec::new(),
+        response_body: body,
+        source_tool: "webfetch".to_string(),
+        request_header_names: input_header_names(input),
+    })
+}
+
+/// Browser exchange: action='fetch' returns the generated
+/// session-fetch result as JSON `{status, url, headers, body}`
+/// (plus a trailing `(type: object)` note); action='open' is a
+/// navigation recorded at status 0 (the bridge reports load
+/// state, not an HTTP status — never invent one).
+fn browser_exchange(input: &Value, output: &str) -> Option<HttpExchange> {
+    let action = crate::tool::normalize_browser_action(input["action"].as_str().unwrap_or(""));
+    match action {
+        "fetch" => {
+            let trimmed = output.trim();
+            let json_text = trimmed
+                .strip_suffix("(type: object)")
+                .map(str::trim_end)
+                .unwrap_or(trimmed);
+            let parsed: Value = serde_json::from_str(json_text).ok().or_else(|| {
+                let start = json_text.find('{')?;
+                let end = json_text.rfind('}')?;
+                serde_json::from_str(&json_text[start..=end]).ok()
+            })?;
+            let status = u16::try_from(parsed["status"].as_u64()?).ok()?;
+            let url = parsed["url"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| input_url(input))?;
+            let headers = parsed["headers"]
+                .as_object()
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(name, value)| {
+                            value
+                                .as_str()
+                                .map(|value| (name.to_ascii_lowercase(), value.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(HttpExchange {
+                method: input_method(input),
+                url,
+                request_body: input_body_text(input),
+                status,
+                response_headers: headers,
+                response_body: parsed["body"]
+                    .as_str()
+                    .filter(|body| !body.trim().is_empty())
+                    .map(|body| body.chars().take(8192).collect()),
+                source_tool: "browser:fetch".to_string(),
+                request_header_names: input_header_names(input),
+            })
+        }
+        "open" => {
+            let url = output
+                .lines()
+                .find_map(|line| line.strip_prefix("url: "))
+                .map(str::trim)
+                .map(str::to_string)
+                .or_else(|| input_url(input))?;
+            if url::Url::parse(&url).is_err() {
+                return None;
+            }
+            Some(HttpExchange {
+                method: "GET".to_string(),
+                url,
+                request_body: None,
+                status: 0,
+                response_headers: Vec::new(),
+                response_body: None,
+                source_tool: "browser:open".to_string(),
+                request_header_names: Vec::new(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Park a hypothesis with its deferral reason and reopen trigger.
+/// The `parked` timestamp map stays the queue-exclusion
+/// authority; this also records why, so summary can surface the
+/// exact reopen condition instead of a bare id.
+pub(crate) fn park_lead(
+    state: &mut EngagementRuntime,
+    lead_id: &str,
+    reason: &str,
+    reopen_trigger: &str,
+) {
+    let now = chrono::Utc::now();
+    state.parked.insert(lead_id.to_string(), now);
+    state.parked_details.insert(
+        lead_id.to_string(),
+        ParkedHypothesis {
+            parked_at: now.to_rfc3339(),
+            reason: reason.to_string(),
+            reopen_trigger: reopen_trigger.to_string(),
+        },
+    );
+}
+
+/// Clear a lead's parked state (both maps) on reopen/transition
+/// back to an active status. Reopen used to leave the parked
+/// stamp behind, so dispatch kept refusing a reopened lead.
+pub(crate) fn unpark_lead(state: &mut EngagementRuntime, lead_id: &str) {
+    state.parked.remove(lead_id);
+    state.parked_details.remove(lead_id);
+}
+
+/// What would reopen a lead blocked for `blocker`, derived from
+/// the blocker/category text. Deterministic keyword classes —
+/// the same classes the reassessment queue watches for changes.
+pub(crate) fn reopen_condition_for(blocker: &str, category: &str) -> String {
+    let text = format!(
+        "{} {}",
+        blocker.to_ascii_lowercase(),
+        category.to_ascii_lowercase()
+    );
+    if [
+        "scope",
+        "authoriz",
+        "out of scope",
+        "out-of-scope",
+        "permission",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+    {
+        "operator scope covering this asset is installed (investigation action=authorize or the operator channel), then reopen with a reason"
+            .to_string()
+    } else if [
+        "credential",
+        "account",
+        "fixture",
+        "session",
+        "otp",
+        "mfa",
+        "totp",
+        "login",
+        "identity",
+        "second owned",
+        "verification code",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+    {
+        "an operator-supplied credential fixture that can complete this step is in hand (configure_session / session headers), then reopen with a reason"
+            .to_string()
+    } else if [
+        "oob",
+        "out-of-band",
+        "out of band",
+        "blind",
+        "callback",
+        "listener",
+        "ssrf",
+        "xxe",
+        "command_injection",
+        "command injection",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+    {
+        "an oob listener is started (oob action=start) and the target can route back to it, then reopen with a reason"
+            .to_string()
+    } else {
+        "new evidence on this asset, a changed response from the surface, or the named prerequisite arriving; then reopen with a reason naming how the blocker cleared"
+            .to_string()
+    }
+}
+
+/// Blocked/parked leads whose blocker may have changed since
+/// they were parked, plus leads with a research reassessment
+/// already pending. Surfacing only: each entry names the trigger
+/// and the reopen condition; nothing here dispatches a probe.
+/// Triggers are read from durable state — installed scope,
+/// credential fixtures in hand, an OOB listener/hit, and assets
+/// on the same host seen after the lead was blocked.
+pub(crate) fn reassessment_queue(state: &EngagementRuntime) -> Vec<Value> {
+    use crate::alphacode_security_core::investigation::InvestigationStatus;
+    let investigation = &state.research.investigation;
+    let scope_installed = state.policy.is_some();
+    let fixture_in_hand = state.session_guard.is_some() || !state.session_headers.is_empty();
+    // Latest asset sighting per host, computed once: summary runs
+    // on every status call and must not rescan assets per lead.
+    let mut host_last_seen: BTreeMap<String, String> = BTreeMap::new();
+    for asset in investigation.assets().values() {
+        let host = target_parts(&asset.locator)
+            .0
+            .unwrap_or_else(|| asset.locator.to_ascii_lowercase());
+        let entry = host_last_seen.entry(host).or_default();
+        if asset.last_seen > *entry {
+            *entry = asset.last_seen.clone();
+        }
+    }
+    let mut queue = Vec::new();
+    for lead in investigation.leads().values() {
+        let blocker = lead.blocker.clone().unwrap_or_default();
+        let parked = state.parked.get(&lead.id);
+        let detail = state.parked_details.get(&lead.id);
+        let watch_text = format!(
+            "{} {} {}",
+            blocker.to_ascii_lowercase(),
+            lead.category.to_ascii_lowercase(),
+            detail
+                .map(|detail| detail.reopen_trigger.to_ascii_lowercase())
+                .unwrap_or_default()
+        );
+        let mut triggers: Vec<&str> = Vec::new();
+        if lead.research.reassessment_pending() {
+            triggers.push("research_reassessment_pending");
+        }
+        let blocked_or_parked = matches!(
+            lead.status,
+            InvestigationStatus::Blocked
+                | InvestigationStatus::Paused
+                | InvestigationStatus::Inconclusive
+        ) || parked.is_some();
+        if blocked_or_parked {
+            if scope_installed
+                && [
+                    "scope",
+                    "authoriz",
+                    "out of scope",
+                    "out-of-scope",
+                    "permission",
+                ]
+                .iter()
+                .any(|marker| watch_text.contains(marker))
+            {
+                triggers.push("scope_installed");
+            }
+            if fixture_in_hand
+                && [
+                    "credential",
+                    "account",
+                    "fixture",
+                    "session",
+                    "otp",
+                    "mfa",
+                    "totp",
+                    "login",
+                    "identity",
+                    "second owned",
+                    "verification code",
+                ]
+                .iter()
+                .any(|marker| watch_text.contains(marker))
+            {
+                triggers.push("credential_fixture_available");
+            }
+            if state.oob_listener_started_at.is_some()
+                && [
+                    "oob",
+                    "out-of-band",
+                    "out of band",
+                    "blind",
+                    "callback",
+                    "listener",
+                    "ssrf",
+                    "xxe",
+                    "command_injection",
+                    "command injection",
+                ]
+                .iter()
+                .any(|marker| watch_text.contains(marker))
+            {
+                triggers.push(if state.oob_last_hit_at.is_some() {
+                    "oob_listener_started_and_hit_recorded"
+                } else {
+                    "oob_listener_started"
+                });
+            }
+            // New evidence on the same host since the block: an
+            // asset locator on this host seen after the blocked
+            // transition (or after parking). Exchange recording
+            // discovers the exchange URL, so fresh traffic on the
+            // host moves last_seen.
+            let blocked_at = lead
+                .history
+                .iter()
+                .rev()
+                .find(|transition| transition.to == InvestigationStatus::Blocked)
+                .map(|transition| transition.at.clone())
+                .or_else(|| parked.map(|at| at.to_rfc3339()));
+            if let Some(blocked_at) = blocked_at {
+                let lead_host = target_parts(&lead.asset)
+                    .0
+                    .unwrap_or_else(|| lead.asset.to_ascii_lowercase());
+                let fresh = host_last_seen
+                    .get(&lead_host)
+                    .is_some_and(|last_seen| last_seen > &blocked_at);
+                if fresh {
+                    triggers.push("new_evidence_on_same_asset");
+                }
+            }
+        }
+        if triggers.is_empty() {
+            continue;
+        }
+        queue.push(json!({
+            "lead_id": lead.id,
+            "asset": lead.asset,
+            "category": lead.category,
+            "status": lead.status.as_str(),
+            "parked": parked.is_some(),
+            "blocker": lead.blocker,
+            "triggers": triggers,
+            "reopen_condition": detail
+                .map(|detail| detail.reopen_trigger.clone())
+                .unwrap_or_else(|| reopen_condition_for(&blocker, &lead.category)),
+            "action": "reassess this lead before new probes: if the blocker cleared, investigation action=reopen with a reason naming how, then plan/execute; if it has not, keep it blocked with the prerequisite recorded. No probe is auto-executed.",
+        }));
+    }
+    queue
+}
+
+/// Parked hypotheses as named deferrals (reason + reopen
+/// trigger), merging the timestamp map with recorded details.
+/// Leads parked before details existed get the reason from their
+/// blocker and a derived reopen condition.
+fn parked_hypotheses_view(state: &EngagementRuntime) -> Vec<Value> {
+    state
+        .parked
+        .iter()
+        .map(|(lead_id, parked_at)| {
+            let lead = state.research.investigation.leads().get(lead_id);
+            let detail = state.parked_details.get(lead_id);
+            json!({
+                "lead_id": lead_id,
+                "asset": lead.map(|lead| lead.asset.clone()),
+                "category": lead.map(|lead| lead.category.clone()),
+                "status": lead.map(|lead| lead.status.as_str()),
+                "parked_at": detail
+                    .map(|detail| detail.parked_at.clone())
+                    .unwrap_or_else(|| parked_at.to_rfc3339()),
+                "reason": detail
+                    .map(|detail| detail.reason.clone())
+                    .or_else(|| lead.and_then(|lead| lead.blocker.clone()))
+                    .unwrap_or_else(|| "parked without a recorded reason (older checkpoint or queue rotation)".to_string()),
+                "reopen_trigger": detail
+                    .map(|detail| detail.reopen_trigger.clone())
+                    .unwrap_or_else(|| {
+                        reopen_condition_for(
+                            lead.and_then(|lead| lead.blocker.as_deref()).unwrap_or(""),
+                            lead.map(|lead| lead.category.as_str()).unwrap_or(""),
+                        )
+                    }),
+            })
+        })
+        .collect()
+}
+
+/// One mutating request a tool call would fire, fingerprinted
+/// for duplicate side-effect detection. Identity label (session/
+/// actor name, never a credential value) and header names are
+/// part of the fingerprint: the same mutation as a different
+/// owned actor is a differential, not a duplicate.
+struct MutatingRequest {
+    fingerprint: String,
+    method: String,
+    scheme: String,
+    host: String,
+    path: String,
+    body_sha256: String,
+}
+
+fn mutating_request(
+    method: &str,
+    url: &str,
+    body_sha256: &str,
+    identity: &str,
+    header_names: &[String],
+) -> Option<MutatingRequest> {
+    let method = method.trim().to_ascii_uppercase();
+    if !matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+        return None;
+    }
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let mut hasher = Sha256::new();
+    hasher.update(method.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(host.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(parsed.path().as_bytes());
+    hasher.update(b"\0");
+    // The query can carry mutation parameters; it is hashed into
+    // the fingerprint but never stored (it also carries tokens).
+    hasher.update(parsed.query().unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(body_sha256.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(identity.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(header_names.join(",").as_bytes());
+    Some(MutatingRequest {
+        fingerprint: hex::encode(hasher.finalize()),
+        method,
+        scheme: parsed.scheme().to_string(),
+        host,
+        path: parsed.path().to_string(),
+        body_sha256: body_sha256.to_string(),
+    })
+}
+
+fn body_sha256_of(input: &Value) -> String {
+    let body = match &input["body"] {
+        Value::String(body) => body.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    // GraphQL mutations ride in query/variables, not body.
+    let graphql = match (&input["query"], &input["variables"]) {
+        (Value::Null, Value::Null) => String::new(),
+        (query, variables) => format!("{query}\0{variables}"),
+    };
+    let multipart = match &input["multipart"] {
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    hex::encode(Sha256::digest(
+        format!("{body}\0{graphql}\0{multipart}").as_bytes(),
+    ))
+}
+
+/// Mutating requests one tool call would fire, across the direct
+/// HTTP paths. Read-only methods are exempt. Race/compare calls
+/// fingerprint once per call (their internal repeats are the
+/// technique, not an accident); a repeated identical race call
+/// still warns. Scanner binaries are excluded: their mutation
+/// surface is the tool's own bounded run, already receipted.
+fn mutating_requests_from_call(tool: &str, input: &Value) -> Vec<MutatingRequest> {
+    let identity = ["session", "actor", "actor_a", "identity"]
+        .iter()
+        .find_map(|key| input.get(key).and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    match tool {
+        "httpflow" => {
+            match input["action"].as_str() {
+                Some(
+                    "compare_preview" | "clear_session" | "show_cookies" | "set_auth"
+                    | "import_cookies" | "get_csrf",
+                ) => Vec::new(),
+                _ => input_url(input)
+                    .and_then(|url| {
+                        // GraphQL is a POST mutation even when the
+                        // caller left method unset.
+                        let method = if input["action"].as_str() == Some("graphql")
+                            && input["method"].as_str().is_none()
+                        {
+                            "POST".to_string()
+                        } else {
+                            input_method(input)
+                        };
+                        mutating_request(
+                            &method,
+                            &url,
+                            &body_sha256_of(input),
+                            &identity,
+                            &input_header_names(input),
+                        )
+                    })
+                    .into_iter()
+                    .collect(),
+            }
+        }
+        "http" | "webfetch" => input_url(input)
+            .and_then(|url| {
+                mutating_request(
+                    &input_method(input),
+                    &url,
+                    &body_sha256_of(input),
+                    &identity,
+                    &input_header_names(input),
+                )
+            })
+            .into_iter()
+            .collect(),
+        "browser" => {
+            if crate::tool::normalize_browser_action(input["action"].as_str().unwrap_or(""))
+                != "fetch"
+            {
+                return Vec::new();
+            }
+            input_url(input)
+                .and_then(|url| {
+                    mutating_request(
+                        &input_method(input),
+                        &url,
+                        &body_sha256_of(input),
+                        &identity,
+                        &input_header_names(input),
+                    )
+                })
+                .into_iter()
+                .collect()
+        }
+        "bash" => input
+            .get("command")
+            .and_then(Value::as_str)
+            .map(|command| {
+                crate::tool::scope::shell_http_invocations(command)
+                    .into_iter()
+                    .filter_map(|invocation| {
+                        mutating_request(
+                            &invocation.method,
+                            &invocation.url,
+                            invocation.body_sha256.as_deref().unwrap_or(""),
+                            "",
+                            &invocation.header_names,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Duplicate side-effect guard, called at dispatch after scope/
+/// authorization and receipt reservation, before the tool runs.
+/// Records each mutating fingerprint; when one was already fired
+/// in this engagement, returns a warning naming the prior
+/// receipt instead of silently re-firing — and the call still
+/// runs (warning-only). Blocking is unsafe here: races,
+/// control/treatment pairs, retests, proof reproduction and
+/// session refresh are legitimate identical mutations, and the
+/// fingerprint cannot see credential values, so two actors
+/// sharing a session label would collide. The explicit override
+/// (`allow_duplicate_mutation: true` in the tool input, stripped
+/// by the registry before dispatch) silences the warning for a
+/// deliberate repeat; the firing is still recorded.
+/// Canary/refresh diagnostic subcalls are exempt by call id.
+pub fn mutating_duplicate_warning(
+    session: &str,
+    call: &str,
+    tool: &str,
+    input: &Value,
+    allow_duplicate: bool,
+) -> Option<String> {
+    if call.contains(":before:") || call.contains(":after:") {
+        return None;
+    }
+    let requests = mutating_requests_from_call(tool, input);
+    if requests.is_empty() || !engagement_exists(session).unwrap_or(false) {
+        return None;
+    }
+    let warning = update(session, |state| {
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut warnings = Vec::new();
+        for request in &requests {
+            match state.mutating_requests.get_mut(&request.fingerprint) {
+                Some(prior) => {
+                    prior.count = prior.count.saturating_add(1);
+                    if !allow_duplicate {
+                        warnings.push(format!(
+                            "duplicate mutating request: {} {}://{}{} (body sha256 {}) was already fired {} time(s) in this engagement, first as receipt `{}` at {}, most recently as receipt `{}` at {}. This call will still run — identical mutations are legitimate for races, control/treatment pairs, retests and proof reproduction — but if the repeat was not deliberate, stop and reconcile against the prior receipt instead of re-firing. To silence this for a deliberate repeat, add \"allow_duplicate_mutation\": true to the tool input.",
+                            request.method,
+                            request.scheme,
+                            request.host,
+                            request.path,
+                            &request.body_sha256[..request.body_sha256.len().min(12)],
+                            prior.count - 1,
+                            prior.first_call_id,
+                            prior.first_at,
+                            prior.last_call_id,
+                            prior.last_at,
+                        ));
+                    }
+                    prior.last_call_id = call.to_string();
+                    prior.last_at = now.clone();
+                }
+                None => {
+                    state.mutating_requests.insert(
+                        request.fingerprint.clone(),
+                        MutatingRequestRecord {
+                            method: request.method.clone(),
+                            host: request.host.clone(),
+                            path: request.path.clone(),
+                            body_sha256: request.body_sha256.clone(),
+                            first_call_id: call.to_string(),
+                            last_call_id: call.to_string(),
+                            first_at: now.clone(),
+                            last_at: now.clone(),
+                            count: 1,
+                        },
+                    );
+                }
+            }
+        }
+        while state.mutating_requests.len() > MAX_MUTATING_REQUEST_FINGERPRINTS {
+            let oldest = state
+                .mutating_requests
+                .iter()
+                .min_by(|a, b| a.1.last_at.cmp(&b.1.last_at))
+                .map(|(fingerprint, _)| fingerprint.clone());
+            match oldest {
+                Some(fingerprint) => {
+                    state.mutating_requests.remove(&fingerprint);
+                }
+                None => break,
+            }
+        }
+        Ok((!warnings.is_empty()).then(|| warnings.join("\n")))
+    });
+    match warning {
+        Ok(warning) => warning,
+        Err(error) => {
+            // The guard must never block the call it annotates.
+            crate::logging::warn(&format!(
+                "duplicate-mutation guard skipped for session {session}: {error}"
+            ));
+            None
+        }
     }
 }
 
@@ -2244,6 +5633,366 @@ fn race_exchanges(input: &Value, output: &str) -> Vec<HttpExchange> {
         .unwrap_or_default()
 }
 
+/// Tools whose output is agent-authored/echoed content. A flag in
+/// their output is not a capture (the agent writing an invented flag
+/// into findings.md must not mint its own provenance).
+fn tool_output_is_evidence(tool: &str) -> bool {
+    !matches!(
+        tool,
+        "write"
+            | "edit"
+            | "multiedit"
+            | "apply_patch"
+            | "todo"
+            | "memory"
+            | "skill_manage"
+            | "investigation"
+    )
+}
+
+/// Synthetic receipt for script solves: a strict-format flag in
+/// recorded tool output auto-creates a *candidate* finding with
+/// provenance (tool, call id, output hash). Exchange recording only
+/// covered httpflow/raw-http/curl-wget, so python/script solves were
+/// unrecorded and finalize-time proof was impossible for exactly the
+/// captures that mattered. Candidate only — never confirmed, never
+/// platform-accepted; promotion still needs the normal gates.
+/// Returns how many candidates were newly created.
+fn record_flag_candidates(
+    state: &mut EngagementRuntime,
+    tool: &str,
+    call: &str,
+    output: &str,
+) -> usize {
+    use crate::alphacode_security_core::flag_provenance::{
+        contains_decoy_marker, extract_flag_tokens, is_strict_bench_flag,
+    };
+    if !tool_output_is_evidence(tool) || contains_decoy_marker(output) {
+        return 0;
+    }
+    let mut created = 0;
+    for flag in extract_flag_tokens(output) {
+        if !is_strict_bench_flag(&flag) {
+            continue;
+        }
+        let already = state.research.findings.iter().any(|finding| {
+            finding.notes.iter().any(|note| note.contains(&flag)) || finding.title.contains(&flag)
+        });
+        if already {
+            continue;
+        }
+        let id = format!(
+            "flag-{}",
+            &hex::encode(Sha256::digest(flag.as_bytes()))[..12]
+        );
+        let mut finding = crate::alphacode_security_core::Finding::new(
+            id,
+            format!("Flag capture candidate {flag}"),
+            crate::alphacode_security_core::VulnerabilityClass::Custom("flag_capture".to_string()),
+            state.research.objective.clone(),
+        );
+        finding.stage = crate::alphacode_security_core::finding::FindingStage::Candidate;
+        finding
+            .stage_history
+            .push(crate::alphacode_security_core::finding::StageTransition {
+                from: Some(crate::alphacode_security_core::finding::FindingStage::Observation),
+                to: crate::alphacode_security_core::finding::FindingStage::Candidate,
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                reason: "strict-format flag observed in recorded tool output".to_string(),
+            });
+        finding.tags = vec!["synthetic_receipt".to_string(), "flag_capture".to_string()];
+        finding.notes = vec![
+            format!("flag: {flag}"),
+            format!(
+                "provenance: tool={tool} call={call} output_sha256={}",
+                hex::encode(Sha256::digest(output.as_bytes()))
+            ),
+            "candidate only: not platform-accepted; submission verdict must be recorded              before any CONFIRMED claim"
+                .to_string(),
+        ];
+        finding.discovered_by = Some(tool.to_string());
+        state.research.add_finding(finding);
+        created += 1;
+    }
+    created
+}
+
+/// Public entry for tool dispatch paths that bypass `observe`:
+/// record strict-format flags from one tool output as candidate
+/// findings. No engagement, no-op (returns 0).
+pub fn record_tool_output_flags(session: &str, tool: &str, output: &str) -> Result<usize> {
+    if !engagement_exists(session)? {
+        return Ok(0);
+    }
+    update(session, |state| {
+        Ok(record_flag_candidates(state, tool, "dispatch", output))
+    })
+}
+
+/// Audit flags claimed in `text` against everything recorded:
+/// exchange bodies/headers plus synthetic-receipt provenance notes
+/// (the recorded script-solve captures). Usable at write/claim time,
+/// not only finalize.
+/// Recorded evidence a claimed flag can be proven against:
+/// exchange bodies/headers, proof test exchanges, and synthetic-
+/// receipt provenance notes (recorded script-solve captures).
+/// Agent-authored finding notes are excluded — they must not mint
+/// their own provenance.
+fn flag_corpus(state: &EngagementRuntime) -> Vec<&str> {
+    let mut corpus: Vec<&str> = state
+        .exchanges
+        .iter()
+        .chain(
+            state
+                .proofs
+                .values()
+                .filter_map(|proof| proof.test_exchange.as_ref()),
+        )
+        .flat_map(|exchange| {
+            exchange.response_body.as_deref().into_iter().chain(
+                exchange
+                    .response_headers
+                    .iter()
+                    .map(|(_, value)| value.as_str()),
+            )
+        })
+        .collect();
+    corpus.extend(
+        state
+            .research
+            .findings
+            .iter()
+            .filter(|finding| finding.tags.iter().any(|tag| tag == "synthetic_receipt"))
+            .flat_map(|finding| finding.notes.iter().map(String::as_str)),
+    );
+    corpus
+}
+
+pub fn audit_flags(
+    state: &EngagementRuntime,
+    text: &str,
+) -> Vec<crate::alphacode_security_core::proof::FlagClaim> {
+    crate::alphacode_security_core::proof::audit_flag_claims(text, &flag_corpus(state))
+}
+
+/// Goal met *with proof*, computed from recorded state: at least one
+/// confirmed/report-stage finding whose proof verifies against the
+/// observed exchanges (flag provenance included). Never inferred
+/// from report prose, and no longer hardcoded false at the call site.
+pub fn goal_met_with_proof(state: &EngagementRuntime) -> bool {
+    use crate::alphacode_security_core::finding::FindingStage;
+    state.research.findings.iter().any(|finding| {
+        matches!(
+            finding.stage,
+            FindingStage::ConfirmedFinding | FindingStage::Report
+        ) && finding.is_reportable(&state.exchanges)
+    })
+}
+
+pub fn goal_met_with_proof_for_session(session: &str) -> bool {
+    with_state_ref(session, goal_met_with_proof)
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
+
+/// Inject registered session headers into an httpflow-shaped tool
+/// input (`headers` object) for names the model did not set, and
+/// register their values for redaction. This is the runtime-side
+/// half of "model never sees operator values": dispatch calls this
+/// after the model produced its input, so operator/custom access
+/// headers reach the wire without entering model context or the
+/// transcript. Returns how many headers were injected.
+pub fn inject_registered_headers(session: &str, input: &mut Value) -> usize {
+    if !input.is_object() {
+        return 0;
+    }
+    let Ok(Some(session_headers)) = with_state_ref(session, |state| state.session_headers.clone())
+    else {
+        return 0;
+    };
+    let mut injected = 0;
+    for headers in session_headers.values() {
+        register_header_values(session, headers);
+        if !input["headers"].is_object() {
+            input["headers"] = json!({});
+        }
+        if let Some(map) = input["headers"].as_object_mut() {
+            for (name, value) in headers {
+                let present = map
+                    .keys()
+                    .any(|existing| existing.eq_ignore_ascii_case(name));
+                if !present {
+                    map.insert(name.clone(), json!(value));
+                    injected += 1;
+                }
+            }
+        }
+    }
+    injected
+}
+
+/// Surface key for probe-loop convergence, when this exchange is a
+/// credential-verification submit: a mutating request to a path
+/// naming an auth/verification step. Scoped to credential surfaces
+/// on purpose — a planned matrix (object ids, race bursts) legitimately
+/// repeats a response shape and is bounded by its experiment plan's
+/// attempt budget, while a verification submit that keeps returning
+/// the same rejection has stopped producing evidence. Query and
+/// fragment are dropped so varying parameters cannot mint a fresh
+/// surface (and a fresh budget) per attempt.
+fn credential_probe_surface(method: &str, url: &str) -> Option<String> {
+    if !matches!(
+        method.trim().to_ascii_uppercase().as_str(),
+        "POST" | "PUT" | "PATCH"
+    ) {
+        return None;
+    }
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    let path = parsed.path().to_ascii_lowercase();
+    let credential_step = path.split('/').any(|segment| {
+        [
+            "otp",
+            "mfa",
+            "2fa",
+            "totp",
+            "verify",
+            "verification",
+            "login",
+            "signin",
+            "sign-in",
+            "auth",
+            "token",
+            "password",
+            "reset",
+            "step-up",
+            "challenge",
+        ]
+        .iter()
+        .any(|marker| segment.contains(marker))
+    });
+    credential_step.then(|| {
+        format!(
+            "{} {}://{}{}",
+            method.trim().to_ascii_uppercase(),
+            parsed.scheme(),
+            host.to_ascii_lowercase(),
+            parsed.path()
+        )
+    })
+}
+
+/// Whether an exchange shows a credential wall: the target is
+/// asking for a one-time code / second factor the agent may not be
+/// able to produce. A wall is a prerequisite statement, not a
+/// finding and not a negative.
+fn credential_wall_surface(exchange: &HttpExchange) -> Option<String> {
+    let body = exchange.response_body.as_deref()?.to_ascii_lowercase();
+    let asks_for_code = [
+        "otp",
+        "one-time code",
+        "one time code",
+        "verification code",
+        "two-factor",
+        "two factor",
+        "2fa",
+        "mfa",
+        "authenticator code",
+    ]
+    .iter()
+    .any(|marker| body.contains(marker));
+    let is_a_wall = ["required", "enter", "sent", "verify", "pending"]
+        .iter()
+        .any(|marker| body.contains(marker));
+    if !(asks_for_code && is_a_wall) {
+        return None;
+    }
+    let parsed = url::Url::parse(&exchange.url).ok()?;
+    Some(format!(
+        "{}://{}{}",
+        parsed.scheme(),
+        parsed.host_str()?.to_ascii_lowercase(),
+        parsed.path()
+    ))
+}
+
+/// Park every lead this converged surface belongs to as Blocked
+/// with the exact prerequisite, so the queue stops offering it and
+/// the record says what would reopen it. Leads are matched by
+/// asset (same origin+path) or by host plus an auth-shaped
+/// category. A lead mid-reassessment is parked in the queue map
+/// only — its status transition waits for the reassessment, which
+/// is the gate that owns it.
+fn park_converged_leads(state: &mut EngagementRuntime, surface: &str, attempts: u32) {
+    use crate::alphacode_security_core::investigation::InvestigationStatus;
+    let Some((_, surface_url)) = surface.split_once(' ') else {
+        return;
+    };
+    let Ok(parsed) = url::Url::parse(surface_url) else {
+        return;
+    };
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let reason = format!(
+        "probe loop converged on {surface}: {attempts} attempts, the last ones \
+         returned no new evidence. Blocked on a credential prerequisite: an \
+         operator-supplied fixture that can complete this step (a test account \
+         with a deliverable code channel, a TOTP seed fixture, or a second \
+         owned account). Reopen when that fixture is in hand or the surface \
+         returns a changed response; do not resume submitting codes without one."
+    );
+    let lead_ids: Vec<String> = state
+        .research
+        .investigation
+        .leads()
+        .values()
+        .filter(|lead| {
+            let asset_host = url::Url::parse(&lead.asset)
+                .ok()
+                .and_then(|asset| asset.host_str().map(str::to_ascii_lowercase))
+                .unwrap_or_else(|| lead.asset.to_ascii_lowercase());
+            asset_host == host
+                && (lead.asset == surface_url
+                    || [
+                        "auth",
+                        "mfa",
+                        "otp",
+                        "session",
+                        "credential",
+                        "login",
+                        "verification",
+                    ]
+                    .iter()
+                    .any(|marker| lead.category.to_ascii_lowercase().contains(marker)))
+        })
+        .map(|lead| lead.id.clone())
+        .collect();
+    let policy = state.policy.clone().unwrap_or_default();
+    for id in lead_ids {
+        park_lead(
+            state,
+            &id,
+            &reason,
+            "an operator-supplied credential fixture that can complete this step is in hand, or the surface returns a changed response",
+        );
+        let status = state.research.investigation.leads()[&id].status;
+        if matches!(
+            status,
+            InvestigationStatus::Hypothesized | InvestigationStatus::Investigating
+        ) {
+            // Best-effort: a pending reassessment refuses the
+            // transition, and the parked map still keeps the lead
+            // out of the queue until it resolves.
+            let _ = state.research.investigation.transition(
+                &id,
+                InvestigationStatus::Blocked,
+                &reason,
+                &policy,
+            );
+        }
+    }
+}
+
 pub fn observe(
     session: &str,
     call: &str,
@@ -2267,6 +6016,12 @@ pub fn observe(
         receipt.elapsed_ms = elapsed_ms;
         receipt.completed_at = Some(chrono::Utc::now().to_rfc3339());
         receipt.sha256 = Some(hex::encode(Sha256::digest(output.as_bytes())));
+        // Script-solve captures enter the ledger here, on every tool
+        // path (bash/python included), guarded or not — this is the
+        // only recording point all dispatch routes share.
+        if !failed {
+            record_flag_candidates(state, tool, call, output);
+        }
         if state.setup_intents.values().any(|id| id == call) && !failed {
             let captured = HttpExchange::parse_http_transcript(tool, input, output)
                 .and_then(|exchange| exchange.response_body)
@@ -2347,6 +6102,34 @@ pub fn observe(
                 .state_bearing_verbs
                 .extend(mined.state_bearing_verbs);
         }
+        // OOB listener state is tool-local; mirror the two facts
+        // the reassessment queue needs (a listener exists, a hit
+        // landed) into durable state as they are observed.
+        if !failed && tool == "oob" {
+            match input["action"].as_str() {
+                Some("start") => {
+                    state
+                        .oob_listener_started_at
+                        .get_or_insert_with(|| chrono::Utc::now().to_rfc3339());
+                }
+                Some("poll") => {
+                    if serde_json::from_str::<Value>(output)
+                        .ok()
+                        .and_then(|value| value["hit_count"].as_u64())
+                        .is_some_and(|hits| hits > 0)
+                    {
+                        state.oob_last_hit_at = Some(chrono::Utc::now().to_rfc3339());
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Scanner/recon output enters the ledger as discovered
+        // assets even though its per-request exchanges cannot be
+        // reconstructed; the call itself is named unrecorded below.
+        if !failed && SCANNER_EVIDENCE_TOOLS.contains(&tool) {
+            discover_scanner_assets(state, tool, output);
+        }
         if failed {
             state.research.record_tool_failure(
                 tool,
@@ -2354,16 +6137,17 @@ pub fn observe(
                 "tool execution failed; inspect the session transcript",
                 chrono::Utc::now(),
             );
-            // A failed network bash call is still network activity
-            // the evidence layer cannot record; count it so the gap
-            // is visible rather than silent.
-            if tool == "bash"
-                && input
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(crate::tool::scope::shell_runs_network_program)
+            // A failed network call is still network activity the
+            // evidence layer cannot record (the request may have
+            // reached the target); name it so the gap is visible
+            // rather than silent. Experiment subcalls are owned
+            // by investigation execute, which records the gap
+            // itself when no exchange comes back.
+            if !state.in_flight.values().any(|id| id == call)
+                && let Some((host, target, reason)) =
+                    unrecorded_classification(tool, input, output, true)
             {
-                state.unrecorded_network_calls = state.unrecorded_network_calls.saturating_add(1);
+                record_unrecorded(state, call, tool, host, target, &reason);
             }
         } else if state.session_guard.is_none() && !state.in_flight.values().any(|id| id == call) {
             // Unguarded path: record exchanges from every HTTP route
@@ -2371,18 +6155,37 @@ pub fn observe(
             // own dispatch/verify flow, unchanged.
             let exchanges = exchanges_from_call(tool, input, output);
             if exchanges.is_empty()
-                && tool == "bash"
-                && input
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(crate::tool::scope::shell_runs_network_program)
+                && let Some((host, target, reason)) =
+                    unrecorded_classification(tool, input, output, false)
             {
-                // Network bash with no statically-known request
-                // (dynamic target, interpreter, scanner): counted,
-                // and `summary` surfaces it as evidence unrecorded.
-                state.unrecorded_network_calls = state.unrecorded_network_calls.saturating_add(1);
+                // Network activity with no recordable exchange
+                // (dynamic bash target, interpreter/scanner,
+                // browser eval fetch, unparseable direct-HTTP
+                // shape): counted and named in `summary`.
+                record_unrecorded(state, call, tool, host, target, &reason);
             }
             for exchange in exchanges {
+                // Probe-loop convergence is charged for *every*
+                // credential submit, duplicates included: identical
+                // exchanges are deduped out of the evidence list
+                // below, which is exactly how a submit loop used to
+                // stay invisible to every budget — each repeat
+                // vanished instead of counting.
+                if let Some(surface) = credential_probe_surface(&exchange.method, &exchange.url) {
+                    let fingerprint =
+                        crate::alphacode_security_core::control_ledger::evidence_fingerprint(
+                            exchange.status,
+                            exchange.response_body.as_deref(),
+                        );
+                    if let crate::alphacode_security_core::control_ledger::ProbeConvergence::Converged {
+                        attempts,
+                        newly_converged: true,
+                        ..
+                    } = state.controls.record_probe_attempt(&surface, &fingerprint)
+                    {
+                        park_converged_leads(state, &surface, attempts);
+                    }
+                }
                 let is_new = !state
                     .exchanges
                     .iter()
@@ -2396,9 +6199,84 @@ pub fn observe(
                 }
             }
             compact_exchanges(session, state);
+        } else if !state.in_flight.values().any(|id| id == call)
+            && !call.contains(":before:")
+            && !call.contains(":after:")
+        {
+            // Guarded hunt, non-experiment call. A human-gated
+            // browser navigation/fetch still records its exchange
+            // (evidence of the visit, status as observed); other
+            // network activity (scanner, browser eval fetch,
+            // dynamic bash) is named unrecorded instead of
+            // silent. Canary/refresh diagnostics are exempt —
+            // recorded as receipts, not experiment evidence.
+            let exchanges = if tool == "browser" {
+                exchanges_from_call(tool, input, output)
+            } else {
+                Vec::new()
+            };
+            if exchanges.is_empty() {
+                if let Some((host, target, reason)) =
+                    unrecorded_classification(tool, input, output, false)
+                {
+                    record_unrecorded(state, call, tool, host, target, &reason);
+                }
+            } else {
+                for exchange in exchanges {
+                    if !state
+                        .exchanges
+                        .iter()
+                        .any(|prior| prior.matches_observed(&exchange))
+                    {
+                        state
+                            .research
+                            .investigation
+                            .discover(&exchange.url, &exchange.source_tool.clone());
+                        state.exchanges.push(exchange);
+                    }
+                }
+                compact_exchanges(session, state);
+            }
         }
         Ok(())
     })
+}
+
+/// Discover assets named in scanner/recon output (URLs, and bare
+/// hostnames for host-list tools), bounded so a wordlist-sized
+/// dump cannot flood the asset map in one call. Returns how many
+/// distinct locators were discovered.
+fn discover_scanner_assets(state: &mut EngagementRuntime, tool: &str, output: &str) -> usize {
+    const MAX_SCANNER_ASSETS_PER_CALL: usize = 50;
+    let host_list_tool = matches!(tool, "subfinder" | "amass" | "assetfinder" | "dnsx");
+    let mut discovered = std::collections::BTreeSet::new();
+    for token in output.split(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '[' | ']' | '{' | '}' | ',')
+    }) {
+        if discovered.len() >= MAX_SCANNER_ASSETS_PER_CALL {
+            break;
+        }
+        let token = token.trim_matches(|c: char| matches!(c, '.' | ')' | '(' | ';' | '|'));
+        let locator = if token.starts_with("http://")
+            || token.starts_with("https://")
+            || (host_list_tool
+                && token.contains('.')
+                && token
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+                && !token.starts_with('-'))
+        {
+            Some(token.to_string())
+        } else {
+            None
+        };
+        if let Some(locator) = locator
+            && discovered.insert(locator.clone())
+        {
+            state.research.investigation.discover(&locator, tool);
+        }
+    }
+    discovered.len()
 }
 
 /// Flush the findings ledger for a session at a termination path
@@ -2407,9 +6285,141 @@ pub fn observe(
 /// write so a hunt that ends between transactions still leaves its
 /// ledger current. Best-effort: no engagement, no-op.
 pub fn flush_session_state(session: &str) {
-    match read(session) {
-        Ok(Some(state)) => flush_findings_ledger(session, &state, ""),
-        Ok(None) => {}
+    flush_session_state_with_reason(session, None);
+}
+
+/// Deadline/heartbeat flush: supervisors that drop a turn on a
+/// deadline call this (or `finalize_flush`) so the ledger, cwd
+/// mirror, and closing summary on disk are current at the cut, not
+/// as of the last completed transaction the agent happened to make.
+/// There is no tick hook inside this module — the heartbeat lives in
+/// the supervisor — so this is the API it calls.
+pub fn heartbeat_flush(session: &str) {
+    // Try-lock: a heartbeat that finds a transaction in flight
+    // skips its tick; that transaction's own flush is fresher.
+    let Ok(_guard) = TRANSACTION.try_lock() else {
+        return;
+    };
+    // Unchanged tick: state checkpoint and cwd findings.md both
+    // carry the stamps the last completed tick saw, so a full
+    // read+render+flush+corpus scan would reproduce the same
+    // verdict. Two stats instead. Any change — a transaction
+    // wrote state, the agent edited findings.md, either file
+    // appeared/vanished — moves a stamp and the tick runs in
+    // full, preserving the 60s staleness bound for changed files.
+    let stamps = heartbeat_stamps(session);
+    if heartbeat_unchanged(session, &stamps) {
+        return;
+    }
+    // Baseline = current render: an unchanged ledger is not
+    // rewritten every tick, but the mirror still re-sweeps agent
+    // prose and repairs a missing/stale runtime section.
+    match with_state_ref(session, |state| {
+        let rendered = state.research.render_findings_ledger();
+        flush_findings_ledger_rendered(session, state, &rendered, None, Some(&rendered));
+    }) {
+        Ok(_) => {}
+        Err(_) => return, // Unreadable state: retry next tick, record nothing.
+    }
+    // Record the pre-flush stamps: if this flush (or a concurrent
+    // writer) changed either file, the next tick sees different
+    // stamps and runs once more before settling into skips.
+    record_heartbeat_stamps(session, stamps);
+}
+
+/// Stamps of the two files a heartbeat tick depends on.
+#[derive(Clone, PartialEq)]
+struct HeartbeatStamps {
+    state: Option<FileStamp>,
+    findings: Option<FileStamp>,
+    /// Fingerprint of the session's registered exact secret values:
+    /// registering a secret must force a sweep tick even when no
+    /// file changed, or the new value could sit in findings.md
+    /// until the next transaction.
+    secrets_fingerprint: String,
+}
+
+static HEARTBEAT_STAMPS: LazyLock<Mutex<BTreeMap<String, HeartbeatStamps>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn heartbeat_stamps(session: &str) -> HeartbeatStamps {
+    let registered = REGISTERED_SECRET_VALUES
+        .lock()
+        .ok()
+        .and_then(|registry| registry.get(session).cloned())
+        .unwrap_or_default();
+    HeartbeatStamps {
+        state: path(session).ok().and_then(|path| file_stamp(&path)),
+        findings: working_dir_for(session)
+            .map(|dir| dir.join("findings.md"))
+            .and_then(|path| file_stamp(&path)),
+        secrets_fingerprint: secrets_fingerprint(&registered),
+    }
+}
+
+fn heartbeat_unchanged(session: &str, stamps: &HeartbeatStamps) -> bool {
+    HEARTBEAT_STAMPS
+        .lock()
+        .ok()
+        .and_then(|recorded| recorded.get(session).cloned())
+        .is_some_and(|recorded| recorded == *stamps)
+}
+
+fn record_heartbeat_stamps(session: &str, stamps: HeartbeatStamps) {
+    if let Ok(mut recorded) = HEARTBEAT_STAMPS.lock() {
+        if recorded.len() >= 256 {
+            recorded.clear();
+        }
+        recorded.insert(session.to_string(), stamps);
+    }
+}
+
+/// Findings-mirror heartbeat period. Staleness bound: while the
+/// process lives, findings.md is re-swept and refreshed at least
+/// this often, so an external deadline kill leaves a file at most
+/// ~one period (plus one flush) behind recorded state — not the
+/// measured 53/29 minutes, which was "time since the agent last
+/// happened to record an update" during a stall loop with no
+/// periodic refresh at all (`heartbeat_flush` had no caller).
+pub const FINDINGS_HEARTBEAT_SECS: u64 = 60;
+
+static HEARTBEAT_SESSIONS: LazyLock<Mutex<std::collections::BTreeSet<String>>> =
+    LazyLock::new(|| Mutex::new(std::collections::BTreeSet::new()));
+
+/// Start the per-session heartbeat once. The thread only ever
+/// calls the best-effort `heartbeat_flush`; with no engagement or
+/// no bound working directory that is a no-op.
+fn ensure_findings_heartbeat(session: &str) {
+    {
+        let Ok(mut sessions) = HEARTBEAT_SESSIONS.lock() else {
+            return;
+        };
+        if sessions.len() >= 256 || !sessions.insert(session.to_string()) {
+            return;
+        }
+    }
+    let session = session.to_string();
+    let _ = std::thread::Builder::new()
+        .name("findings-heartbeat".to_string())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(FINDINGS_HEARTBEAT_SECS));
+                heartbeat_flush(&session);
+            }
+        });
+}
+
+/// Termination flush with the reason recorded in the closing
+/// summary (deadline, operator stop, completion, failure).
+pub fn finalize_flush(session: &str, reason: &str) {
+    flush_session_state_with_reason(session, Some(reason));
+}
+
+fn flush_session_state_with_reason(session: &str, reason: Option<&str>) {
+    match with_state_ref(session, |state| {
+        flush_findings_ledger(session, state, "", reason)
+    }) {
+        Ok(_) => {}
         Err(error) => {
             crate::logging::warn(&format!("findings ledger flush skipped: {error}"));
         }
@@ -2418,6 +6428,17 @@ pub fn flush_session_state(session: &str) {
 
 impl EngagementRuntime {
     pub fn summary(&self) -> Value {
+        // One ranked gap pass and one confirmed-findings
+        // verification for every consumer below (posture, markdown,
+        // strategy, submission decision): each used to recompute
+        // the full matrix / proof check independently.
+        let crate::alphacode_security_core::gap_audit::GapViews {
+            total: gap_total,
+            setup_count: gap_setup_count,
+            quick_wins: gap_quick_wins,
+            markdown: coverage_gaps_markdown,
+        } = self.coverage.gap_views(8);
+        let confirmed = crate::operator_handoff::confirmed_findings(self);
         let investigation = &self.research.investigation;
         let mut lead_states = std::collections::BTreeMap::new();
         for lead in investigation.leads().values() {
@@ -2425,38 +6446,90 @@ impl EngagementRuntime {
                 .entry(format!("{:?}", lead.status).to_lowercase())
                 .or_insert(0usize) += 1;
         }
-        let gap_samples: Vec<_> = investigation
-            .coverage_gaps()
+        let all_gaps = investigation.coverage_gaps();
+        let coverage_gaps_total = all_gaps.len();
+        let gap_samples: Vec<_> = all_gaps
             .into_iter()
             .take(5)
             .map(|a| a.locator.clone())
             .collect();
-        let pending_reassessments = investigation
+        // Blocked leads with their blocker text: the fixture handoff.
+        // A hunt that ends with credential-walled surfaces must hand the
+        // operator an exact list (endpoint, blocker, reopen path), not a
+        // prose memory of dead ends.
+        let blocked_leads: Vec<Value> = investigation
             .leads()
             .values()
-            .filter(|l| l.research.reassessment_pending())
-            .count();
+            .filter(|lead| {
+                matches!(
+                    lead.status,
+                    crate::alphacode_security_core::investigation::InvestigationStatus::Blocked
+                )
+            })
+            .map(|lead| {
+                json!({
+                    "lead_id": lead.id,
+                    "asset": lead.asset,
+                    "category": lead.category,
+                    "blocker": lead.blocker,
+                    "reopen_condition": reopen_condition_for(
+                        lead.blocker.as_deref().unwrap_or(""),
+                        &lead.category,
+                    ),
+                    "reopen": "investigation action=reopen with a reason once the prerequisite is in hand (no new proof required for blocked leads)",
+                })
+            })
+            .collect();
+        // Automatic reassessment surfacing: research-pending
+        // leads plus blocked/parked leads whose blocker may have
+        // changed (scope installed, fixture in hand, OOB listener
+        // started, new evidence on the host). The count is the
+        // queue length — it used to count only research-pending
+        // leads, so blocked hypotheses never resurfaced.
+        let reassessment_queue = reassessment_queue(self);
+        let pending_reassessments = reassessment_queue.len();
         // Blind classes cannot be confirmed from the target's own reply: an
         // SSRF fetch, an XXE entity, or a command-injection execution either
         // reaches a listener the engagement controls or it is unobservable.
-        // This runtime registers no out-of-band receiver, so those classes
-        // top out at "inconclusive: no receiver" — say so here instead of
-        // letting the model record their absence as a negative.
+        // The `oob` tool is that listener, bounded by target-to-operator
+        // routability — say both halves here instead of letting the model
+        // record absence as a negative or assume a loopback listener is
+        // reachable from a remote target.
         let out_of_band_blind_classes = json!({
-            "available": false,
+            "available": true,
+            "tool": "oob",
             "classes": ["ssrf", "xxe", "command_injection"],
-            "effect": "In-band effects are still testable. Blind/time-based confirmation needs an out-of-band receiver this runtime does not provide; record those attempts as `inconclusive` with cause `control_not_reached`, never `contradicts`."
+            "effect": "Confirm blind classes with the oob listener: action=start, embed callback_url + probe label in the probe, action=poll for the hit (token + label + peer IP). Bound: the target must route back to this host (lab/LAN, forwarded port, or operator tunnel via public_base_url); a loopback listener proves nothing against a remote target. No hit is inconclusive with cause `control_not_reached`, never `contradicts`."
         });
+        // Credential walls seen in recent exchanges: a wall plus
+        // no fixture in hand is a blocked lead with an exact
+        // prerequisite, not a reason to keep submitting.
+        let mut credential_walls: Vec<Value> = Vec::new();
+        for exchange in self.exchanges.iter().rev().take(200) {
+            if let Some(surface) = credential_wall_surface(exchange)
+                && !credential_walls
+                    .iter()
+                    .any(|wall| wall["surface"] == surface)
+            {
+                credential_walls.push(json!({
+                    "surface": surface,
+                    "prerequisite": "an operator-supplied fixture that can complete this step (test account with a deliverable code channel, TOTP seed fixture, or second owned account)",
+                    "action": "if that fixture is not in hand, record the lead blocked with this prerequisite and reopen condition, request the fixture, and move to independent work",
+                }));
+            }
+        }
         json!({
             "session_id": self.research.session_id,
-            "objective": self.research.objective,
+            "objective": redact_for_export(self, &self.research.objective),
             "out_of_band_blind_classes": out_of_band_blind_classes,
             "assets": investigation.assets().len(),
             "leads": investigation.leads().len(),
             "lead_states": lead_states,
-            "coverage_gaps": gap_samples.len(),
+            "coverage_gaps": coverage_gaps_total,
+            "coverage_gaps_total": coverage_gaps_total,
             "coverage_gap_samples": gap_samples,
             "pending_reassessments": pending_reassessments,
+            "pending_reassessment_leads": reassessment_queue,
             "chains": investigation.chain_transitions().len(),
             "tool_calls": self.ledger.tool_calls,
             "tool_call_budget": self.ledger.tool_call_budget,
@@ -2469,31 +6542,97 @@ impl EngagementRuntime {
             "observed_exchanges": self.exchanges.len(),
             "archived_exchanges": self.archived_exchanges,
             "archived_receipts": self.archived_receipts,
-            // Evidence the layer could not record (dynamic-target or
-            // interpreter/scanner bash). Non-zero means gates keyed
-            // on exchanges are seeing only part of the hunt; the
-            // model is told, not left to assume its work is recorded.
+            // Retention-bound drains (proofs/controls/bundles/dns)
+            // are archived to hunt/*-archive.jsonl, never dropped;
+            // these counts are the visible marker that state is a
+            // retained window, not the whole record.
+            "archived_collections": archive_counts(&self.research.session_id),
+            "retained_collections": {
+                "proofs": self.proofs.len(),
+                "control_records": self.controls.len(),
+                "dns_observations": self.dns.len(),
+                "bundle_endpoints": self.bundles.endpoints.len(),
+                "bundle_hosts": self.bundles.hosts.len(),
+            },
+            // Evidence the layer could not record (dynamic-target
+            // or interpreter/scanner bash, browser eval fetch,
+            // scanner binaries, failed direct-HTTP calls). Non-zero
+            // means gates keyed on exchanges are seeing only part
+            // of the hunt; the named list says exactly which calls
+            // (tool/host/time/reason, most recent window) instead
+            // of a bare count.
             "evidence_unrecorded_network_calls": self.unrecorded_network_calls,
+            "evidence_unrecorded_network": self.unrecorded_network,
+            "evidence_unrecorded_note": if self.unrecorded_network_calls as usize > self.unrecorded_network.len() {
+                "list is the most recent window; the count is the engagement total"
+            } else {
+                "every unrecorded network call is listed"
+            },
             "scope": {
                 "policy_installed": self.policy.is_some(),
                 "grant": self.scope_grant,
                 "posture": if self.policy.is_some() {
                     "findings are verified against the installed operator policy; out-of-scope endpoints are refused"
                 } else {
-                    "no operator scope policy installed; findings are recorded scope-unverified, never scope-approved. Declare scope via the operator channel (e.g. ALPHACODE_RUN_SCOPE) to verify."
+                    "no operator scope policy installed; findings are recorded scope-unverified, never scope-approved. Surface operator_request verbatim to the operator; the agent cannot install scope itself."
+                },
+                "operator_request": if self.policy.is_some() {
+                    Value::Null
+                } else {
+                    crate::operator_handoff::scope_request(self, &[], &[], None, None)
                 },
             },
-            "operator_decision": self.last_operator_decision,
+            // The submission decision gate: never null. Pending until
+            // the operator records approved/rejected out of band; the
+            // next-step guidance that used to occupy this key is
+            // operator_next_step below.
+            "operator_decision": crate::operator_handoff::submission_decision_with_confirmed(self, &confirmed),
+            "operator_next_step": self.last_operator_decision,
+            "coverage": crate::operator_handoff::coverage_posture_with_gap_count(self, gap_total),
+            "submission": {
+                "confirmed_findings": confirmed.len(),
+                "report_artifact": "hunt/submission-report.md",
+                "decision_request_artifact": "hunt/operator-decision-request.json",
+                "scope_request_artifact": "hunt/operator-scope-request.json",
+            },
             "proof_checked_experiments": self.proofs.keys().collect::<Vec<_>>(),
             "root_cause_groups": self.dedup.groups(),
             "retests": self.retests,
-            "coverage_gaps_markdown": self.coverage.to_markdown(),
+            "coverage_gaps_markdown": coverage_gaps_markdown,
             "invalid_measurements": self.invalid_measurements,
-            "parked_hypotheses": self.parked,
+            "parked_hypotheses": parked_hypotheses_view(self),
+            "oob": {
+                "listener_started_at": self.oob_listener_started_at,
+                "last_hit_at": self.oob_last_hit_at,
+            },
+            // Duplicate side-effect guard state: distinct mutating
+            // fingerprints fired, and how many were repeats. The
+            // guard warns at dispatch with the prior receipt; it
+            // never blocks (races/retests/differentials are
+            // legitimate identical mutations).
+            "mutating_requests": {
+                "distinct_fingerprints": self.mutating_requests.len(),
+                "duplicate_firings": self.mutating_requests.values().map(|r| r.count.saturating_sub(1)).sum::<u64>(),
+            },
+            // Credential surfaces whose probe loop converged: further
+            // submits are refused at dispatch until a blocked lead
+            // for the host is reopened on fresh evidence. Named here
+            // so the stop reaches the model as state, not folklore.
+            "probe_convergence": self.controls.converged_surfaces().iter().map(|streak| json!({
+                "surface": streak.surface,
+                "attempts": streak.attempts,
+                "no_new_evidence_streak": streak.no_new_evidence_streak,
+                "reopen_condition": streak.reopen_condition,
+                "action": "stop submitting to this surface; record/keep the lead blocked with its credential prerequisite and request the operator fixture instead of looping",
+            })).collect::<Vec<_>>(),
+            "credential_walls": credential_walls,
+            "blocked_leads": blocked_leads,
+            "fixture_handoff": "blocked_leads + credential_walls are the operator fixture request list: each names the surface and prerequisite; provision the fixture, then reopen the lead with a reason. Todo completion does not override this ledger: a hunt is not complete while coverage_gaps_total > 0 or blocked leads lack a recorded prerequisite.",
             "bundle_inventory": self.bundles,
             "takeover_candidates": crate::alphacode_security_core::dns_watch::candidates(&self.dns),
             "research_summary": investigation.research_summary(),
-            "interpretation": "Proof checks record controlled differentials, not confirmed impact or complete coverage. Use gaps, blocked reasons, and reassessments to adapt next steps."
+            "strategy": crate::hunt_strategy::strategy_with_views(self, confirmed.len(), &gap_quick_wins, gap_setup_count),
+            "interpretation": "Proof checks record controlled differentials, not confirmed impact or complete coverage. Use gaps, blocked reasons, and reassessments to adapt next steps. Follow strategy.mode/directive: it is computed from recorded yield, coverage and context, not a suggestion to re-derive."
         })
     }
 
@@ -2561,6 +6700,11 @@ mod tests {
             archived_receipts: 0,
             archived_call_id_hashes: Default::default(),
             unrecorded_network_calls: 0,
+            unrecorded_network: Vec::new(),
+            parked_details: BTreeMap::new(),
+            mutating_requests: BTreeMap::new(),
+            oob_listener_started_at: None,
+            oob_last_hit_at: None,
             last_operator_decision: None,
         }
     }
@@ -2709,6 +6853,645 @@ mod tests {
         );
     }
 
+    /// webfetch and browser session fetch/navigation record
+    /// exchanges like httpflow does; a webfetch run-cache answer
+    /// sent no request and records nothing.
+    #[test]
+    fn webfetch_and_browser_record_exchanges() {
+        let exchanges = exchanges_from_call(
+            "webfetch",
+            &json!({"url": "https://example.com/api", "method": "POST", "body": "{}", "headers": {"authorization": "Bearer x"}}),
+            "Fetched https://example.com/api (0.1KB, 1 lines)\n\n{\"ok\":true}",
+        );
+        assert_eq!(exchanges.len(), 1);
+        assert_eq!(exchanges[0].source_tool, "webfetch");
+        assert_eq!(exchanges[0].method, "POST");
+        assert_eq!(
+            exchanges[0].status, 0,
+            "unstated status is unknown, not 200"
+        );
+        assert_eq!(exchanges[0].request_header_names, vec!["authorization"]);
+
+        let exchanges = exchanges_from_call(
+            "webfetch",
+            &json!({"url": "https://example.com/gone"}),
+            "Fetched https://example.com/gone (0.0KB, 1 lines)\nHTTP 404 Not Found\n\nnope",
+        );
+        assert_eq!(exchanges[0].status, 404);
+
+        let cached = "https://example.com/gone already returned HTTP 404 earlier in this \
+                      session; answered from the run cache instead of re-fetching.";
+        assert!(
+            exchanges_from_call(
+                "webfetch",
+                &json!({"url": "https://example.com/gone"}),
+                cached
+            )
+            .is_empty()
+        );
+        assert!(
+            unrecorded_classification(
+                "webfetch",
+                &json!({"url": "https://example.com/gone"}),
+                cached,
+                false
+            )
+            .is_none(),
+            "a cache answer sent no request; nothing is unrecorded"
+        );
+
+        let exchanges = exchanges_from_call(
+            "browser",
+            &json!({"action": "fetch", "url": "https://example.com/graphql", "method": "POST", "body": "{}"}),
+            "{\"status\":200,\"url\":\"https://example.com/graphql\",\"headers\":{\"content-type\":\"application/json\"},\"body\":\"{\\\"data\\\":{}}\",\"truncated\":false}\n\n(type: object)",
+        );
+        assert_eq!(exchanges.len(), 1);
+        assert_eq!(exchanges[0].source_tool, "browser:fetch");
+        assert_eq!(exchanges[0].status, 200);
+        assert_eq!(exchanges[0].response_headers.len(), 1);
+
+        let exchanges = exchanges_from_call(
+            "browser",
+            &json!({"action": "open", "url": "https://example.com/login"}),
+            "tab_id: 3\nurl: https://example.com/login\ntitle: Login\nstatus: complete",
+        );
+        assert_eq!(exchanges.len(), 1);
+        assert_eq!(exchanges[0].source_tool, "browser:open");
+        assert_eq!(exchanges[0].status, 0);
+    }
+
+    /// Typed probes record one exchange per request, provenance
+    /// `probe:<action>`, headers transcribed (Set-Cookie redacted by
+    /// the tool), transport failure kept at status 0.
+    #[test]
+    fn probe_records_typed_exchanges() {
+        let output = json!({
+            "probe": "probe",
+            "action": "cors_check",
+            "url": "https://example.com/api",
+            "class_slug": "cors",
+            "verdict": "candidate",
+            "signals": [],
+            "exchanges": [
+                {
+                    "method": "GET",
+                    "url": "https://example.com/api",
+                    "status": 200,
+                    "response_headers": [
+                        ["access-control-allow-origin", "https://probe.invalid"],
+                        ["set-cookie", "session=<redacted>; HttpOnly"]
+                    ],
+                    "body_preview": "{}",
+                    "request_header_names": ["origin"]
+                },
+                {
+                    "method": "GET",
+                    "url": "https://example.com/api",
+                    "status": 0,
+                    "response_headers": [],
+                    "body_preview": "",
+                    "request_header_names": ["origin"],
+                    "error": "timed out"
+                }
+            ],
+            "interpretation": "x",
+            "next_step": "y"
+        })
+        .to_string();
+        let exchanges = exchanges_from_call(
+            "probe",
+            &json!({"action": "cors_check", "url": "https://example.com/api"}),
+            &output,
+        );
+        assert_eq!(exchanges.len(), 2);
+        assert_eq!(exchanges[0].source_tool, "probe:cors_check");
+        assert_eq!(exchanges[0].status, 200);
+        assert_eq!(exchanges[0].request_header_names, vec!["origin"]);
+        assert_eq!(
+            exchanges[0].response_headers[1],
+            (
+                "set-cookie".to_string(),
+                "session=<redacted>; HttpOnly".to_string()
+            )
+        );
+        assert_eq!(
+            exchanges[1].status, 0,
+            "transport failure invents no status"
+        );
+        assert!(exchanges[1].response_body.is_none());
+
+        // Unparseable probe output records nothing and is named.
+        assert!(
+            exchanges_from_call("probe", &json!({"url": "https://example.com"}), "boom").is_empty()
+        );
+        assert!(
+            unrecorded_classification(
+                "probe",
+                &json!({"action": "cors_check", "url": "https://example.com/api"}),
+                "boom",
+                false
+            )
+            .is_some()
+        );
+    }
+
+    /// Every network path that cannot record an exchange is
+    /// named by the classification; local/offline calls are not.
+    #[test]
+    fn unrecorded_classification_names_every_gap() {
+        let cases: Vec<(&str, Value, &str, bool, Option<&str>)> = vec![
+            (
+                "browser",
+                json!({"action": "eval", "script": "return await (await fetch('https://example.com/api/me')).text()"}),
+                "{}",
+                false,
+                Some("example.com"),
+            ),
+            (
+                "nuclei",
+                json!({"target": "https://example.com"}),
+                "[]",
+                false,
+                Some("example.com"),
+            ),
+            (
+                "bash",
+                json!({"command": "curl \"$TARGET\""}),
+                "x",
+                false,
+                None,
+            ),
+            (
+                "bash",
+                json!({"command": "python3 exploit.py https://example.com/login"}),
+                "done",
+                false,
+                Some("example.com"),
+            ),
+            (
+                "webfetch",
+                json!({"url": "https://example.com/api?token=secret"}),
+                "",
+                true,
+                Some("example.com"),
+            ),
+            (
+                "httpflow",
+                json!({"action": "compare_actors", "url": "https://example.com/api/users/2"}),
+                "{}",
+                false,
+                Some("example.com"),
+            ),
+        ];
+        for (tool, input, output, failed, host) in cases {
+            let (got_host, target, reason) =
+                unrecorded_classification(tool, &input, output, failed)
+                    .unwrap_or_else(|| panic!("{tool} must be classified unrecorded"));
+            assert_eq!(got_host.as_deref(), host, "{tool}");
+            assert!(!reason.is_empty(), "{tool}");
+            if let Some(target) = target {
+                assert!(!target.contains("secret"), "query never stored: {target}");
+                assert!(!target.contains('?'), "{target}");
+            }
+        }
+        // Local/offline shapes are not network gaps.
+        assert!(
+            unrecorded_classification(
+                "bash",
+                &json!({"command": "python3 solve.py"}),
+                "flag",
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            unrecorded_classification(
+                "httpflow",
+                &json!({"action": "compare_preview"}),
+                "{}",
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            unrecorded_classification(
+                "browser",
+                &json!({"action": "eval", "script": "return document.title"}),
+                "Login",
+                false
+            )
+            .is_none()
+        );
+        assert!(unrecorded_classification("read", &json!({}), "x", false).is_none());
+    }
+
+    /// The unrecorded list is bounded, counted in total, and
+    /// surfaced by name in summary + closing summary.
+    #[test]
+    fn unrecorded_list_is_bounded_and_surfaced() {
+        let mut state = runtime_with_exchanges(Vec::new());
+        for i in 0..(MAX_UNRECORDED_NETWORK_DETAIL + 5) {
+            record_unrecorded(
+                &mut state,
+                &format!("call-{i}"),
+                "nuclei",
+                Some("example.com".into()),
+                Some("https://example.com/".into()),
+                "scanner output held as call receipt only",
+            );
+        }
+        assert_eq!(
+            state.unrecorded_network_calls as usize,
+            MAX_UNRECORDED_NETWORK_DETAIL + 5
+        );
+        assert_eq!(
+            state.unrecorded_network.len(),
+            MAX_UNRECORDED_NETWORK_DETAIL
+        );
+        assert_eq!(
+            state.unrecorded_network[0].call_id, "call-5",
+            "oldest detail rows drain first"
+        );
+        let summary = state.summary();
+        assert_eq!(
+            summary["evidence_unrecorded_network"]
+                .as_array()
+                .map(Vec::len),
+            Some(MAX_UNRECORDED_NETWORK_DETAIL)
+        );
+        assert!(
+            summary["evidence_unrecorded_note"]
+                .as_str()
+                .is_some_and(|note| note.contains("recent window"))
+        );
+        let closing = closing_summary(&state, None);
+        assert!(
+            closing.contains("Evidence unrecorded: nuclei https://example.com/"),
+            "{closing}"
+        );
+    }
+
+    fn blocked_lead(
+        state: &mut EngagementRuntime,
+        asset: &str,
+        category: &str,
+        blocker: &str,
+    ) -> String {
+        state.research.investigation.discover(asset, "test");
+        let id = state
+            .research
+            .investigation
+            .propose(asset, category, "test claim")
+            .unwrap();
+        state
+            .research
+            .investigation
+            .transition(
+                &id,
+                crate::alphacode_security_core::investigation::InvestigationStatus::Blocked,
+                blocker,
+                &Default::default(),
+            )
+            .unwrap();
+        id
+    }
+
+    /// Blocked leads resurface when their blocker may have
+    /// changed: fixture in hand, scope installed, OOB listener
+    /// started, new evidence on the host. Parked leads carry
+    /// reason + reopen trigger; unparking clears both maps.
+    #[test]
+    fn blocked_leads_resurface_when_blocker_changes() {
+        let mut state = runtime_with_exchanges(Vec::new());
+        let credential = blocked_lead(
+            &mut state,
+            "https://example.com/login",
+            "auth",
+            "blocked on credential prerequisite: no second owned account fixture",
+        );
+        let scoped = blocked_lead(
+            &mut state,
+            "https://api.example.com/admin",
+            "idor",
+            "asset is out of scope; no operator scope installed",
+        );
+        let blind = blocked_lead(
+            &mut state,
+            "https://example.com/fetch",
+            "ssrf",
+            "blind ssrf: no oob listener to observe the callback",
+        );
+        park_lead(
+            &mut state,
+            &credential,
+            "probe loop converged",
+            "an operator-supplied credential fixture is in hand",
+        );
+        // Nothing has changed yet: only the same-host fresh-asset
+        // trigger may fire from the other leads' discovery, so
+        // assert on trigger kinds after each change instead.
+        state.session_headers.insert(
+            "owned-a".into(),
+            [("cookie".into(), "session=x".into())]
+                .into_iter()
+                .collect(),
+        );
+        state.policy = Some(Default::default());
+        state.oob_listener_started_at = Some(chrono::Utc::now().to_rfc3339());
+        let queue = reassessment_queue(&state);
+        let triggers_for = |id: &str| -> Vec<String> {
+            queue
+                .iter()
+                .find(|entry| entry["lead_id"] == id)
+                .map(|entry| {
+                    entry["triggers"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|trigger| trigger.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert!(
+            triggers_for(&credential).contains(&"credential_fixture_available".to_string()),
+            "{queue:?}"
+        );
+        assert!(
+            triggers_for(&scoped).contains(&"scope_installed".to_string()),
+            "{queue:?}"
+        );
+        assert!(
+            triggers_for(&blind).contains(&"oob_listener_started".to_string()),
+            "{queue:?}"
+        );
+        let summary = state.summary();
+        assert_eq!(
+            summary["pending_reassessments"].as_u64(),
+            Some(queue.len() as u64)
+        );
+        let parked = summary["parked_hypotheses"].as_array().unwrap();
+        assert_eq!(parked.len(), 1);
+        assert_eq!(parked[0]["reason"], "probe loop converged");
+        assert!(
+            parked[0]["reopen_trigger"]
+                .as_str()
+                .is_some_and(|trigger| trigger.contains("credential fixture"))
+        );
+        unpark_lead(&mut state, &credential);
+        assert!(!state.parked.contains_key(&credential));
+        assert!(!state.parked_details.contains_key(&credential));
+    }
+
+    /// New evidence on the same host after the block queues the
+    /// lead even when no fixture/scope/listener changed.
+    #[test]
+    fn new_evidence_on_same_host_queues_reassessment() {
+        let mut state = runtime_with_exchanges(Vec::new());
+        let id = blocked_lead(
+            &mut state,
+            "https://example.com/old",
+            "idor",
+            "surface returned a changed response shape; needs a fresh look",
+        );
+        state
+            .research
+            .investigation
+            .discover("https://example.com/new-endpoint", "httpflow");
+        let queue = reassessment_queue(&state);
+        assert!(
+            queue.iter().any(|entry| entry["lead_id"] == id
+                && entry["triggers"].as_array().is_some_and(|triggers| triggers
+                    .iter()
+                    .any(|trigger| trigger == "new_evidence_on_same_asset"))),
+            "{queue:?}"
+        );
+    }
+
+    /// Mutating fingerprints: read-only exempt, identity
+    /// distinguishes actors, bash/graphql/browser shapes covered.
+    #[test]
+    fn mutating_fingerprints_cover_direct_paths() {
+        assert!(
+            mutating_requests_from_call(
+                "httpflow",
+                &json!({"action": "request", "method": "GET", "url": "https://example.com/api"})
+            )
+            .is_empty(),
+            "read-only methods are exempt"
+        );
+        let first = mutating_requests_from_call(
+            "httpflow",
+            &json!({"action": "request", "method": "POST", "url": "https://example.com/api/transfer?x=1", "body": "{\"amount\":1}", "session": "owned-a"}),
+        );
+        let repeat = mutating_requests_from_call(
+            "httpflow",
+            &json!({"action": "request", "method": "POST", "url": "https://example.com/api/transfer?x=1", "body": "{\"amount\":1}", "session": "owned-a"}),
+        );
+        let other_actor = mutating_requests_from_call(
+            "httpflow",
+            &json!({"action": "request", "method": "POST", "url": "https://example.com/api/transfer?x=1", "body": "{\"amount\":1}", "session": "owned-b"}),
+        );
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].fingerprint, repeat[0].fingerprint);
+        assert_ne!(
+            first[0].fingerprint, other_actor[0].fingerprint,
+            "same mutation as another owned actor is a differential"
+        );
+        assert_eq!(
+            first[0].path, "/api/transfer",
+            "query is hashed, not stored"
+        );
+        assert_eq!(
+            mutating_requests_from_call(
+                "httpflow",
+                &json!({"action": "graphql", "url": "https://example.com/graphql", "query": "mutation { pay }"})
+            )
+            .len(),
+            1,
+            "graphql defaults to a mutating POST"
+        );
+        assert_eq!(
+            mutating_requests_from_call(
+                "bash",
+                &json!({"command": "curl -X DELETE https://example.com/api/users/2"})
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            mutating_requests_from_call(
+                "browser",
+                &json!({"action": "fetch", "method": "PATCH", "url": "https://example.com/api/me", "body": "{}"})
+            )
+            .len(),
+            1
+        );
+        assert!(
+            mutating_requests_from_call(
+                "bash",
+                &json!({"command": "curl https://example.com/api"})
+            )
+            .is_empty()
+        );
+    }
+
+    /// End to end at dispatch: first firing records silently, a
+    /// repeat warns naming the prior receipt, the explicit
+    /// override silences it, and the firing is still counted.
+    #[test]
+    fn duplicate_mutation_warns_with_prior_receipt() {
+        with_temp_home("dup-mutation", |session| {
+            ensure_started(session, "duplicate mutation test").unwrap();
+            let input = json!({"action": "request", "method": "POST", "url": "https://example.com/api/transfer", "body": "{\"amount\":1}"});
+            assert!(
+                mutating_duplicate_warning(session, "call-1", "httpflow", &input, false).is_none()
+            );
+            let warning = mutating_duplicate_warning(session, "call-2", "httpflow", &input, false)
+                .expect("repeat must warn");
+            assert!(warning.contains("call-1"), "{warning}");
+            assert!(warning.contains("allow_duplicate_mutation"), "{warning}");
+            assert!(
+                mutating_duplicate_warning(session, "call-3", "httpflow", &input, true).is_none(),
+                "explicit override silences the warning"
+            );
+            let state = read(session).unwrap().unwrap();
+            assert_eq!(state.mutating_requests.len(), 1);
+            assert_eq!(
+                state.mutating_requests.values().next().unwrap().count,
+                3,
+                "override firings are still recorded"
+            );
+            // Canary diagnostics never warn.
+            assert!(
+                mutating_duplicate_warning(
+                    session,
+                    "exp:before:canary:0",
+                    "httpflow",
+                    &input,
+                    false
+                )
+                .is_none()
+            );
+        });
+    }
+
+    /// Observe integration: scanner output discovers assets and
+    /// is named unrecorded; webfetch records an exchange.
+    #[test]
+    fn observe_records_scanner_gap_and_webfetch_exchange() {
+        with_temp_home("observe-evidence", |session| {
+            ensure_started(session, "observe evidence test").unwrap();
+            reserve(session, "scan-1", "httpx").unwrap();
+            observe(
+                session,
+                "scan-1",
+                "httpx",
+                &json!({"targets": ["example.com"]}),
+                "https://example.com/login [200]\nhttps://example.com/api [401]",
+                false,
+                5,
+            )
+            .unwrap();
+            reserve(session, "fetch-1", "webfetch").unwrap();
+            observe(
+                session,
+                "fetch-1",
+                "webfetch",
+                &json!({"url": "https://example.com/login"}),
+                "Fetched https://example.com/login (0.1KB, 1 lines)\n\nhello",
+                false,
+                5,
+            )
+            .unwrap();
+            let state = read(session).unwrap().unwrap();
+            assert_eq!(state.unrecorded_network_calls, 1);
+            assert_eq!(state.unrecorded_network[0].tool, "httpx");
+            assert!(
+                state
+                    .research
+                    .investigation
+                    .assets()
+                    .contains_key("https://example.com/login"),
+                "scanner output URLs enter as assets"
+            );
+            assert_eq!(state.exchanges.len(), 1);
+            assert_eq!(state.exchanges[0].source_tool, "webfetch");
+        });
+    }
+
+    #[test]
+    fn mirror_section_preserves_agent_content_and_refreshes_in_place() {
+        let agent = "# My notes\n\nagent prose FLAG{bola-order-2} [UNPROVEN]\n";
+        let merged = merge_runtime_section(agent, "SECTION-V1");
+        assert!(merged.starts_with(agent), "{merged}");
+        assert!(merged.contains("SECTION-V1"));
+        let section = format!("{RUNTIME_SECTION_START}\nV1\n{RUNTIME_SECTION_END}");
+        let with_section = merge_runtime_section(agent, &section);
+        let refreshed = merge_runtime_section(
+            &with_section,
+            &format!("{RUNTIME_SECTION_START}\nV2\n{RUNTIME_SECTION_END}"),
+        );
+        assert!(refreshed.starts_with(agent), "{refreshed}");
+        assert!(
+            refreshed.contains("V2") && !refreshed.contains("V1"),
+            "{refreshed}"
+        );
+        assert_eq!(merge_runtime_section("", "S"), "S\n");
+    }
+
+    #[test]
+    fn exact_header_values_are_redacted_from_exports() {
+        let mut state = runtime_with_exchanges(Vec::new());
+        state.session_headers.insert(
+            "owned-a".to_string(),
+            [(
+                "x-operator-access".to_string(),
+                "custom-value-9f3ac21bd7".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let redacted = redact_for_export(&state, "header was custom-value-9f3ac21bd7 ok");
+        assert!(!redacted.contains("custom-value-9f3ac21bd7"), "{redacted}");
+        assert!(redacted.contains("[REDACTED_CUSTOM]"), "{redacted}");
+    }
+
+    #[test]
+    fn script_flag_becomes_candidate_with_provenance_once() {
+        let mut state = runtime_with_exchanges(Vec::new());
+        assert_eq!(
+            record_flag_candidates(&mut state, "bash", "call-1", "solve.py\nFLAG{0123abcdef}"),
+            1
+        );
+        assert_eq!(
+            record_flag_candidates(&mut state, "bash", "call-2", "FLAG{0123abcdef}"),
+            0
+        );
+        assert_eq!(
+            record_flag_candidates(&mut state, "write", "call-3", "FLAG{89abcdef01}"),
+            0
+        );
+        assert_eq!(
+            record_flag_candidates(&mut state, "bash", "call-4", "FLAG{bola-order-2}"),
+            0
+        );
+        let finding = &state.research.findings[0];
+        assert_eq!(
+            finding.stage,
+            crate::alphacode_security_core::finding::FindingStage::Candidate
+        );
+        assert!(finding.notes.iter().any(|n| n.contains("output_sha256=")));
+        let audits = audit_flags(&state, "FLAG{0123abcdef} FLAG{bola-order-2}");
+        assert!(audits[0].provenance.is_proven());
+        assert!(!audits[1].provenance.is_proven());
+        assert!(!goal_met_with_proof(&state));
+        let counts = findings_counts(&state);
+        assert_eq!(counts.candidate, 1);
+        assert_eq!(counts.confirmed, 0);
+        assert!(closing_summary(&state, Some("deadline")).contains("Finalised: deadline"));
+    }
+
     /// Long-run bounds: exchanges past the retention cap drain to
     /// the archive (proof-referenced ones stay), and finished
     /// receipts drain instead of hard-stopping the hunt. Archived receipt
@@ -2770,5 +7553,866 @@ mod tests {
         assert_eq!(state.archived_receipts, drained as u64);
         // A drained id stays refused via the exact-ID side index.
         assert!(archived_receipt_exists(&session, "call-0").expect("archive lookup succeeds"));
+        // Drain leaves the marker covering the full archive length,
+        // so later bucket misses are authoritative (no archive scan).
+        let hunt = hunt_directory(&session).expect("hunt directory");
+        let archive_len = std::fs::metadata(hunt.join("receipts-archive.jsonl"))
+            .expect("archive metadata")
+            .len();
+        assert_eq!(
+            std::fs::read_to_string(hunt.join("receipt-index/complete")).expect("marker"),
+            format!("v2 {archive_len}")
+        );
+        assert!(
+            !archived_receipt_exists(&session, "call-never-archived")
+                .expect("archive lookup succeeds")
+        );
+    }
+
+    /// Run `run` with `ALPHACODE_HOME` pointed at a fresh temp dir
+    /// (serialized with the other env-mutating tests), restoring the
+    /// previous value even on panic.
+    fn with_temp_home<T>(suffix: &str, run: impl FnOnce(&str) -> T) -> T {
+        let _env_lock = crate::storage::lock_test_env();
+        let temp_home = tempfile::tempdir().unwrap();
+        struct RestoreHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreHome {
+            fn drop(&mut self) {
+                if let Some(previous) = &self.0 {
+                    crate::alphacode_core::env::set_var("ALPHACODE_HOME", previous);
+                } else {
+                    crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+                }
+            }
+        }
+        let _restore_home = RestoreHome(std::env::var_os("ALPHACODE_HOME"));
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp_home.path());
+        let session = format!("receipt-index-{suffix}-{}", std::process::id());
+        run(&session)
+    }
+
+    fn receipt_archive_line(id: &str) -> String {
+        json!({
+            "call_id": id,
+            "receipt": {
+                "tool": "httpflow",
+                "finished": true,
+                "failed": false,
+                "sha256": null,
+                "elapsed_ms": 1,
+                "completed_at": "2026-01-01T00:00:00Z",
+            },
+        })
+        .to_string()
+    }
+
+    fn write_receipt_archive(session: &str, ids: &[&str]) {
+        let hunt = hunt_directory(session).expect("hunt directory");
+        std::fs::create_dir_all(&hunt).unwrap();
+        let lines: Vec<String> = ids.iter().map(|id| receipt_archive_line(id)).collect();
+        std::fs::write(
+            hunt.join("receipts-archive.jsonl"),
+            format!("{}\n", lines.join("\n")),
+        )
+        .unwrap();
+    }
+
+    fn append_receipt_archive(session: &str, id: &str) {
+        use std::io::Write as _;
+        let archive = hunt_directory(session)
+            .expect("hunt directory")
+            .join("receipts-archive.jsonl");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(archive)
+            .unwrap();
+        writeln!(file, "{}", receipt_archive_line(id)).unwrap();
+    }
+
+    fn receipt_marker(session: &str) -> String {
+        std::fs::read_to_string(
+            hunt_directory(session)
+                .expect("hunt directory")
+                .join("receipt-index/complete"),
+        )
+        .expect("marker readable")
+    }
+
+    fn receipt_archive_file_len(session: &str) -> u64 {
+        std::fs::metadata(
+            hunt_directory(session)
+                .expect("hunt directory")
+                .join("receipts-archive.jsonl"),
+        )
+        .expect("archive metadata")
+        .len()
+    }
+
+    /// With a marker covering the full archive length, a bucket miss
+    /// is authoritative: an ID present in the archive bytes but not
+    /// in the index must read as absent, proving no archive scan
+    /// happens on the miss path (the old O(n²) behavior).
+    #[test]
+    fn receipt_index_miss_is_authoritative_when_marker_covers_archive() {
+        with_temp_home("authoritative", |session| {
+            write_receipt_archive(session, &["call-a"]);
+            assert!(archived_receipt_exists(session, "call-a").unwrap());
+            assert_eq!(
+                receipt_marker(session),
+                format!("v2 {}", receipt_archive_file_len(session))
+            );
+            // Simulate a complete index over a longer archive that
+            // simply does not contain call-b.
+            append_receipt_archive(session, "call-b");
+            let index_dir = hunt_directory(session).unwrap().join("receipt-index");
+            write_receipt_index_marker(&index_dir, receipt_archive_file_len(session)).unwrap();
+            assert!(
+                !archived_receipt_exists(session, "call-b").unwrap(),
+                "complete-index miss must not fall back to an archive scan"
+            );
+            // The indexed ID stays refused on replay and retrievable.
+            assert!(archived_receipt_exists(session, "call-a").unwrap());
+            let receipt = archived_receipt(session, "call-a")
+                .unwrap()
+                .expect("archived receipt retrievable");
+            assert_eq!(receipt.tool, "httpflow");
+            assert!(archived_receipt(session, "call-b").unwrap().is_none());
+        });
+    }
+
+    /// Archive bytes appended after the marker's covered length are
+    /// tail-indexed on the next lookup, and the marker advances.
+    #[test]
+    fn receipt_index_tail_indexes_appended_archive_bytes() {
+        with_temp_home("tail", |session| {
+            write_receipt_archive(session, &["call-a"]);
+            assert!(archived_receipt_exists(session, "call-a").unwrap());
+            append_receipt_archive(session, "call-b");
+            assert!(
+                archived_receipt_exists(session, "call-b").unwrap(),
+                "appended tail must be indexed, not missed"
+            );
+            assert_eq!(
+                receipt_marker(session),
+                format!("v2 {}", receipt_archive_file_len(session))
+            );
+            assert!(!archived_receipt_exists(session, "call-unknown").unwrap());
+            assert!(archived_receipt(session, "call-b").unwrap().is_some());
+        });
+    }
+
+    /// A legacy `v1` marker proves nothing about coverage: the index
+    /// rebuilds (clearing stale buckets) and the marker migrates.
+    #[test]
+    fn receipt_index_v1_marker_migrates_with_rebuild() {
+        with_temp_home("v1", |session| {
+            write_receipt_archive(session, &["call-a", "call-b"]);
+            let index_dir = hunt_directory(session).unwrap().join("receipt-index");
+            std::fs::create_dir_all(&index_dir).unwrap();
+            std::fs::write(index_dir.join("complete"), "v1").unwrap();
+            // Stale bucket claiming a ghost ID the archive never held.
+            let ghost_hash = call_id_hash("call-ghost");
+            std::fs::write(
+                index_dir.join(format!("{}.jsonl", &ghost_hash[..2])),
+                format!("{ghost_hash}\n"),
+            )
+            .unwrap();
+            assert!(archived_receipt_exists(session, "call-a").unwrap());
+            assert_eq!(
+                receipt_marker(session),
+                format!("v2 {}", receipt_archive_file_len(session))
+            );
+            assert!(archived_receipt_exists(session, "call-b").unwrap());
+            assert!(
+                !archived_receipt_exists(session, "call-ghost").unwrap(),
+                "rebuild must clear stale buckets"
+            );
+        });
+    }
+
+    #[test]
+    fn write_text_atomic_replaces_without_temp_litter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("findings.md");
+        write_text_atomic(&path, "agent prose v1\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "agent prose v1\n");
+        write_text_atomic(&path, "agent prose v2, longer\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "agent prose v2, longer\n"
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1, "no temp file left behind");
+    }
+
+    /// The mirror preserves agent content outside the markers, an
+    /// unchanged flush does not rewrite the file (stamp hit), and a
+    /// findings.md whose runtime section was deleted is repaired.
+    #[test]
+    fn mirror_preserves_agent_content_and_unchanged_flush_does_not_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = format!("mirror-test-{}", std::process::id());
+        register_working_dir(&session, dir.path());
+        let state = runtime_with_exchanges(Vec::new());
+        let path = dir.path().join("findings.md");
+        let agent = "# My notes\n\nagent prose stays\n";
+        std::fs::write(&path, agent).unwrap();
+
+        mirror_findings_to_working_dir(&session, &state, None);
+        let mirrored = std::fs::read_to_string(&path).unwrap();
+        assert!(mirrored.starts_with(agent), "{mirrored}");
+        assert!(mirrored.contains(RUNTIME_SECTION_START));
+        assert!(mirrored.contains(RUNTIME_SECTION_END));
+        assert!(
+            MIRROR_STAMPS
+                .lock()
+                .unwrap()
+                .contains_key(&(session.clone(), path.clone())),
+            "mirror write records a stamp"
+        );
+
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let rendered = state.research.render_findings_ledger();
+        flush_findings_ledger(&session, &state, &rendered, None);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            modified,
+            "unchanged flush must not rewrite findings.md"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), mirrored);
+
+        // Agent deletes the runtime section: next flush repairs it,
+        // still preserving the agent's own content.
+        std::fs::write(&path, agent).unwrap();
+        assert!(!mirror_is_current(&session, &state));
+        flush_findings_ledger(&session, &state, &rendered, None);
+        let repaired = std::fs::read_to_string(&path).unwrap();
+        assert!(repaired.starts_with(agent), "{repaired}");
+        assert!(repaired.contains(RUNTIME_SECTION_START));
+    }
+
+    /// Replay of the v1.1.50 measurement failure: agent-authored
+    /// findings carried an invented flag, a placeholder, a recorded
+    /// flag, and the operator header in plaintext, none annotated or
+    /// redacted. The mirror sweep must fix the first, second, and
+    /// fourth and leave the recorded flag bare — on an
+    /// unchanged-ledger flush, which used to early-return.
+    #[test]
+    fn mirror_sweep_annotates_unproven_and_redacts_header_on_unchanged_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = format!("sweep-test-{}", std::process::id());
+        register_working_dir(&session, dir.path());
+        let mut recorded = exchange("http://127.0.0.1:3000/api/v1/orders/1", 200);
+        recorded.response_body = Some("{\"proof\":\"FLAG{107a4ebbec}\"}".to_string());
+        let mut state = runtime_with_exchanges(vec![recorded]);
+        state.research.objective =
+            "brief\n    X-Operator-Key: fake-operator-value-0123456789\n".to_string();
+        let path = dir.path().join("findings.md");
+        let agent = "# Report\n\n\
+            **Proof strings:** `FLAG{bola-order-2}`, `FLAG{107a4ebbec}`, `FLAG{...}`\n\
+            Repro: curl -H 'X-Operator-Key: fake-operator-value-0123456789' /api\n";
+        std::fs::write(&path, agent).unwrap();
+
+        mirror_findings_to_working_dir(&session, &state, None);
+        let mirrored = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            mirrored.contains("FLAG{bola-order-2} [UNPROVEN"),
+            "{mirrored}"
+        );
+        assert!(mirrored.contains("FLAG{...} [UNPROVEN"), "{mirrored}");
+        assert!(
+            mirrored.contains("`FLAG{107a4ebbec}`"),
+            "recorded flag stays bare: {mirrored}"
+        );
+        assert!(
+            !mirrored.contains("fake-operator-value-0123456789"),
+            "operator header value must not survive anywhere: {mirrored}"
+        );
+        assert!(mirror_is_current(&session, &state));
+
+        // Agent rewrites findings (bash/write path) with a fresh bare
+        // invented flag; ledger unchanged. The next flush must still
+        // sweep — this is the exact bypass measured.
+        let rewritten = format!("{mirrored}\nLater claim: FLAG{{invented-again-1}}\n");
+        std::fs::write(&path, &rewritten).unwrap();
+        assert!(!mirror_is_current(&session, &state));
+        let rendered = state.research.render_findings_ledger();
+        flush_findings_ledger(&session, &state, &rendered, None);
+        let swept = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            swept.contains("FLAG{invented-again-1} [UNPROVEN"),
+            "{swept}"
+        );
+        // Idempotent: a second unchanged flush rewrites nothing.
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        flush_findings_ledger(&session, &state, &rendered, None);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            modified
+        );
+
+        // Once the capture is recorded, the annotation clears.
+        let mut capture = exchange("http://127.0.0.1:3000/api/v1/orders/2", 200);
+        capture.response_body = Some("FLAG{bola-order-2}".to_string());
+        state.exchanges.push(capture);
+        assert!(
+            !mirror_is_current(&session, &state),
+            "corpus growth must invalidate the stamp"
+        );
+        flush_findings_ledger(&session, &state, &rendered, None);
+        let cleared = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !cleared.contains("FLAG{bola-order-2} [UNPROVEN"),
+            "{cleared}"
+        );
+    }
+
+    #[test]
+    fn credential_header_harvest_shapes_and_prose_guard() {
+        let text = "X-AlphaCode-Key: abcdef0123456789abcdef01\n\
+            -H 'Authorization: Bearer tok_0123456789abcdef'\n\
+            \"x-api-token\": \"zzz0123456789abcdef\"\n\
+            access: granted to the dashboard\n\
+            Content-Type: application/json\n";
+        let values = credential_header_values(text);
+        assert!(
+            values.contains(&"abcdef0123456789abcdef01".to_string()),
+            "{values:?}"
+        );
+        assert!(
+            values.contains(&"tok_0123456789abcdef".to_string()),
+            "{values:?}"
+        );
+        assert!(
+            values.contains(&"zzz0123456789abcdef".to_string()),
+            "{values:?}"
+        );
+        assert_eq!(values.len(), 3, "{values:?}");
+        let redacted = redact_credential_headers(text);
+        assert!(!redacted.contains("abcdef0123456789abcdef01"), "{redacted}");
+        assert!(redacted.contains("access: granted"), "{redacted}");
+    }
+
+    /// Heartbeat flush repairs agent prose written since the last
+    /// recorded update, without needing a transaction.
+    #[test]
+    fn heartbeat_flush_sweeps_agent_findings() {
+        with_temp_home("heartbeat", |session| {
+            let dir = tempfile::tempdir().unwrap();
+            ensure_started_in(session, "heartbeat objective", Some(dir.path())).unwrap();
+            let path = dir.path().join("findings.md");
+            let existing = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(
+                &path,
+                format!("{existing}\nAgent claim FLAG{{never-observed-9}}\n"),
+            )
+            .unwrap();
+            heartbeat_flush(session);
+            let swept = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                swept.contains("FLAG{never-observed-9} [UNPROVEN"),
+                "{swept}"
+            );
+        });
+    }
+
+    #[test]
+    fn heartbeat_unchanged_tick_skips_and_changed_file_sweeps() {
+        with_temp_home("heartbeat-skip", |session| {
+            let dir = tempfile::tempdir().unwrap();
+            ensure_started_in(session, "heartbeat objective", Some(dir.path())).unwrap();
+            let path = dir.path().join("findings.md");
+            heartbeat_flush(session);
+            // Settled: stamps match, so the next tick is two stats,
+            // not a read+render+flush.
+            assert!(heartbeat_unchanged(session, &heartbeat_stamps(session)));
+            let settled = std::fs::read_to_string(&path).unwrap();
+            heartbeat_flush(session);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), settled);
+            // Agent edit moves the findings stamp: the tick runs
+            // and sweeps, preserving the staleness bound.
+            std::fs::write(
+                &path,
+                format!("{settled}\nAgent claim FLAG{{never-observed-10}}\n"),
+            )
+            .unwrap();
+            assert!(!heartbeat_unchanged(session, &heartbeat_stamps(session)));
+            heartbeat_flush(session);
+            let swept = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                swept.contains("FLAG{never-observed-10} [UNPROVEN"),
+                "{swept}"
+            );
+        });
+    }
+
+    #[test]
+    fn corpus_fingerprint_cache_key_tracks_corpus_mutations() {
+        let mut recorded = exchange("https://example.com/a", 200);
+        recorded.response_body = Some("FLAG{aaaaaaaaaa}".to_string());
+        let mut state = runtime_with_exchanges(vec![recorded]);
+        // Cached value is the uncached value.
+        assert_eq!(
+            corpus_fingerprint(&state),
+            corpus_fingerprint_uncached(&state)
+        );
+        assert_eq!(corpus_fingerprint(&state), corpus_fingerprint(&state));
+        let key_before = corpus_key(&state);
+        assert_eq!(corpus_key(&state.clone()), key_before);
+
+        // Append (capture lands): key and fingerprint move.
+        let mut capture = exchange("https://example.com/b", 200);
+        capture.response_body = Some("FLAG{bbbbbbbbbb}".to_string());
+        state.exchanges.push(capture);
+        assert!(corpus_key(&state) != key_before);
+        assert_eq!(
+            corpus_fingerprint(&state),
+            corpus_fingerprint_uncached(&state)
+        );
+
+        // Archive drain (oldest leaves, archived count rises): key moves.
+        let key_before_drain = corpus_key(&state);
+        state.exchanges.remove(0);
+        state.archived_exchanges += 1;
+        assert!(corpus_key(&state) != key_before_drain);
+
+        // Proof insert: key moves.
+        let key_before_proof = corpus_key(&state);
+        state
+            .proofs
+            .insert("lead-1".to_string(), ProofObject::new("lead-1"));
+        assert!(corpus_key(&state) != key_before_proof);
+    }
+
+    #[test]
+    fn archive_counts_cache_invalidates_on_bump() {
+        with_temp_home("archive-counts", |session| {
+            assert_eq!(archive_counts(session), json!({}));
+            bump_archive_count(session, "proofs", 2);
+            assert_eq!(archive_counts(session), json!({"proofs": 2}));
+            bump_archive_count(session, "proofs", 3);
+            assert_eq!(archive_counts(session), json!({"proofs": 5}));
+        });
+    }
+
+    #[test]
+    fn credential_probe_surface_scopes_to_mutating_auth_steps() {
+        assert_eq!(
+            credential_probe_surface("POST", "https://API.example.test/auth/verify-otp?attempt=3")
+                .as_deref(),
+            Some("POST https://api.example.test/auth/verify-otp"),
+            "query variation must not mint a fresh surface or budget"
+        );
+        // Reads and planned-matrix shapes are not convergence surfaces.
+        assert!(credential_probe_surface("GET", "https://api.example.test/auth/me").is_none());
+        assert!(credential_probe_surface("POST", "https://api.example.test/orders/123").is_none());
+    }
+
+    #[test]
+    fn credential_wall_names_the_prerequisite_in_summary() {
+        let mut wall = exchange("https://api.example.test/login", 200);
+        wall.method = "POST".into();
+        wall.response_body = Some(
+            "{\"status\":\"otp_required\",\"message\":\"enter the verification code sent to you\"}"
+                .into(),
+        );
+        assert_eq!(
+            credential_wall_surface(&wall).as_deref(),
+            Some("https://api.example.test/login")
+        );
+        let state = runtime_with_exchanges(vec![wall]);
+        let summary = state.summary();
+        assert_eq!(
+            summary["credential_walls"][0]["surface"],
+            "https://api.example.test/login"
+        );
+        assert!(
+            summary["credential_walls"][0]["prerequisite"]
+                .as_str()
+                .is_some_and(|text| text.contains("operator-supplied fixture"))
+        );
+        // An ordinary rejection is not a wall.
+        let mut rejection = exchange("https://api.example.test/login", 401);
+        rejection.response_body = Some("invalid credentials".into());
+        assert!(credential_wall_surface(&rejection).is_none());
+    }
+
+    #[test]
+    fn converged_surface_parks_matching_lead_as_blocked_with_reopen() {
+        use crate::alphacode_security_core::investigation::InvestigationStatus;
+        let mut state = runtime_with_exchanges(Vec::new());
+        let _ = state
+            .research
+            .investigation
+            .discover("https://api.example.test/auth/verify-otp", "test");
+        let id = state
+            .research
+            .investigation
+            .propose(
+                "https://api.example.test/auth/verify-otp",
+                "mfa",
+                "empty code is accepted",
+            )
+            .unwrap();
+        state
+            .research
+            .investigation
+            .plan(
+                &id,
+                "empty code is rejected".into(),
+                vec!["submit empty code once".into()],
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        state
+            .research
+            .investigation
+            .transition(
+                &id,
+                InvestigationStatus::Hypothesized,
+                "bounded probe set planned",
+                &Default::default(),
+            )
+            .unwrap();
+        park_converged_leads(
+            &mut state,
+            "POST https://api.example.test/auth/verify-otp",
+            9,
+        );
+        let lead = &state.research.investigation.leads()[&id];
+        assert_eq!(lead.status, InvestigationStatus::Blocked);
+        assert!(state.parked.contains_key(&id));
+        let blocker = lead.blocker.as_deref().unwrap_or_default();
+        assert!(blocker.contains("operator-supplied fixture"), "{blocker}");
+        assert!(blocker.contains("Reopen when"), "{blocker}");
+    }
+
+    /// C-6 residual caps: proofs/controls/bundles/dns drain to
+    /// append-only archives past their bounds, protected records
+    /// (live-lead proof, candidate/closed controls, converged
+    /// streak, takeover-candidate DNS) never drain, and drained
+    /// proofs/DNS stay retrievable by key/host.
+    #[test]
+    fn collection_caps_archive_excess_and_keep_protected_records() {
+        use crate::alphacode_security_core::control_ledger::{
+            ControlOutcome, DEFAULT_NO_NEW_EVIDENCE_LIMIT,
+        };
+        use crate::alphacode_security_core::dns_watch::{DnsObservation, Resolution};
+        with_temp_home("collection-caps", |session| {
+            let mut state = runtime_with_exchanges(Vec::new());
+            // A live lead's proof is protected; the rest are orphans.
+            let _ = state
+                .research
+                .investigation
+                .discover("https://example.com/api", "test");
+            let lead_id = state
+                .research
+                .investigation
+                .propose("https://example.com/api", "idor", "cross-account read")
+                .unwrap();
+            state
+                .proofs
+                .insert(lead_id.clone(), ProofObject::new(lead_id.clone()));
+            for i in 0..retention_trigger(MAX_RETAINED_PROOFS) + 10 {
+                let key = format!("orphan-{i:05}");
+                state.proofs.insert(key.clone(), ProofObject::new(key));
+            }
+            assert!(compact_proofs(session, &mut state));
+            assert_eq!(state.proofs.len(), MAX_RETAINED_PROOFS);
+            assert!(
+                state.proofs.contains_key(&lead_id),
+                "live-lead proof drained"
+            );
+            let drained_proof = archived_proof(session, "orphan-00000")
+                .unwrap()
+                .expect("drained proof retrievable from archive");
+            assert_eq!(drained_proof.finding_id, "orphan-00000");
+            assert!(archived_proof(session, &lead_id).unwrap().is_none());
+
+            // Controls: invalid bulk drains oldest-first; candidate,
+            // control_works closure, and probe-convergence records stay.
+            state.controls.classify(
+                "POST /api/transfer",
+                "authz",
+                ControlOutcome::ControlBypassed,
+                "cross-account transfer accepted",
+            );
+            state.controls.classify(
+                "POST /api/login",
+                "rate_limit",
+                ControlOutcome::ControlWorks,
+                "429 after 5 attempts",
+            );
+            // The first attempt is evidence; the surface converges once
+            // DEFAULT_NO_NEW_EVIDENCE_LIMIT consecutive repeats follow it.
+            for _ in 0..DEFAULT_NO_NEW_EVIDENCE_LIMIT + 1 {
+                state
+                    .controls
+                    .record_probe_attempt("POST https://example.com/verify", "same");
+            }
+            assert!(
+                state
+                    .controls
+                    .probe_streak("POST https://example.com/verify")
+                    .is_some_and(|streak| streak.converged)
+            );
+            for i in 0..retention_trigger(MAX_RETAINED_CONTROL_RECORDS) + 10 {
+                state.controls.classify(
+                    format!("GET /bulk/{i:05}"),
+                    "authz",
+                    ControlOutcome::Invalid,
+                    "harness precondition failed",
+                );
+            }
+            assert!(compact_controls(session, &mut state, true));
+            assert_eq!(state.controls.len(), MAX_RETAINED_CONTROL_RECORDS);
+            assert_eq!(state.controls.candidates().len(), 1);
+            assert!(
+                !state
+                    .controls
+                    .should_continue("POST /api/login", "rate_limit"),
+                "control_works closure drained and reopened the budget"
+            );
+            assert!(
+                state
+                    .controls
+                    .probe_streak("POST https://example.com/verify")
+                    .is_some_and(|streak| streak.converged),
+                "converged streak drained"
+            );
+
+            // Non-converged streaks drain lowest-first past their cap.
+            for i in 0..retention_trigger(MAX_RETAINED_PROBE_STREAKS) + 10 {
+                state
+                    .controls
+                    .record_probe_attempt(&format!("POST https://h{i:05}.example/verify"), "fp");
+            }
+            assert!(compact_controls(session, &mut state, true));
+            assert!(
+                state
+                    .controls
+                    .probe_streak("POST https://example.com/verify")
+                    .is_some_and(|streak| streak.converged),
+                "converged streak drained by streak compaction"
+            );
+
+            // Bundles: per-set cap, lexicographic tail archived.
+            for i in 0..retention_trigger(MAX_RETAINED_BUNDLE_ENDPOINTS) + 10 {
+                state.bundles.endpoints.insert(format!("/api/{i:05}"));
+            }
+            assert!(compact_bundles(session, &mut state));
+            assert_eq!(state.bundles.endpoints.len(), MAX_RETAINED_BUNDLE_ENDPOINTS);
+            assert!(state.bundles.endpoints.contains("/api/00000"));
+
+            // DNS: oldest bulk drains; the takeover candidate stays
+            // and a drained row is retrievable by host.
+            state.dns.push(DnsObservation {
+                host: "dangling.example".into(),
+                cname: Some("gone.provider.example".into()),
+                cname_resolution: Resolution::NxDomain,
+                edge_status: None,
+            });
+            for i in 0..retention_trigger(MAX_RETAINED_DNS_OBSERVATIONS) + 10 {
+                state.dns.push(DnsObservation {
+                    host: format!("h{i:05}.example"),
+                    cname: None,
+                    cname_resolution: Resolution::Addresses(vec!["192.0.2.1".parse().unwrap()]),
+                    edge_status: None,
+                });
+            }
+            assert!(compact_dns(session, &mut state));
+            assert_eq!(state.dns.len(), MAX_RETAINED_DNS_OBSERVATIONS);
+            assert!(
+                state.dns.iter().any(|row| row.host == "dangling.example"),
+                "takeover-candidate DNS row drained"
+            );
+            assert_eq!(
+                crate::alphacode_security_core::dns_watch::candidates(&state.dns).len(),
+                1
+            );
+            let drained_dns = archived_dns_observation(session, "h00000.example")
+                .unwrap()
+                .expect("drained DNS row retrievable from archive");
+            assert_eq!(drained_dns.host, "h00000.example");
+
+            // Count markers + summary visibility: archived, not dropped.
+            let counts = archive_counts(session);
+            for collection in ["proofs", "controls", "bundles", "dns"] {
+                assert!(
+                    counts[collection].as_u64().is_some_and(|n| n > 0),
+                    "missing archive count for {collection}: {counts}"
+                );
+            }
+            let mut summary_state = state;
+            summary_state.research.session_id = session.to_string();
+            let summary = summary_state.summary();
+            assert_eq!(summary["archived_collections"], counts);
+            assert_eq!(
+                summary["retained_collections"]["proofs"],
+                MAX_RETAINED_PROOFS
+            );
+            // Integrity + ledger render survive compaction.
+            summary_state
+                .research
+                .investigation
+                .check_integrity()
+                .unwrap();
+            assert!(!summary_state.research.render_findings_ledger().is_empty());
+        });
+    }
+
+    /// Below the hysteresis trigger nothing drains, and a second
+    /// compaction right after a drain is a no-op (no duplicate
+    /// archive lines for the same records).
+    #[test]
+    fn collection_caps_are_noop_below_trigger_and_after_drain() {
+        with_temp_home("collection-caps-noop", |session| {
+            let mut state = runtime_with_exchanges(Vec::new());
+            for i in 0..MAX_RETAINED_PROOFS + 10 {
+                let key = format!("orphan-{i:05}");
+                state.proofs.insert(key.clone(), ProofObject::new(key));
+            }
+            assert!(!compact_proofs(session, &mut state));
+            assert_eq!(state.proofs.len(), MAX_RETAINED_PROOFS + 10);
+            for i in MAX_RETAINED_PROOFS + 10..retention_trigger(MAX_RETAINED_PROOFS) + 10 {
+                let key = format!("orphan-{i:05}");
+                state.proofs.insert(key.clone(), ProofObject::new(key));
+            }
+            assert!(compact_proofs(session, &mut state));
+            let counts_after_drain = archive_counts(session);
+            assert!(!compact_proofs(session, &mut state));
+            assert_eq!(archive_counts(session), counts_after_drain);
+        });
+    }
+
+    /// Cache equivalence: committed transactions are served from
+    /// memory, but a checkpoint rewritten behind the cache's back
+    /// (another process) invalidates the entry by stamp and the
+    /// next read/update builds on the foreign state.
+    #[test]
+    fn cache_invalidates_on_external_checkpoint_rewrite() {
+        with_temp_home("cache-external-rewrite", |session| {
+            ensure_started(session, "cache test").unwrap();
+            update(session, |state| {
+                state.ledger.tool_calls = 7;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(read(session).unwrap().unwrap().ledger.tool_calls, 7);
+
+            // Foreign writer: same staged-rename publish, no cache.
+            let checkpoint = path(session).unwrap();
+            let mut foreign = read_uncached(session, &checkpoint).unwrap();
+            foreign.ledger.tool_calls = 9;
+            crate::storage::write_json_fast(&checkpoint, &foreign).unwrap();
+
+            assert_eq!(
+                read(session).unwrap().unwrap().ledger.tool_calls,
+                9,
+                "stamp mismatch must evict the cached state"
+            );
+            update(session, |state| {
+                state.ledger.tool_calls += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(read(session).unwrap().unwrap().ledger.tool_calls, 10);
+        });
+    }
+
+    /// A failed transaction discards its mutations exactly as
+    /// before the cache: the taken entry is not restored, so the
+    /// next read re-parses the untouched disk state.
+    #[test]
+    fn failed_update_leaves_disk_state_authoritative() {
+        with_temp_home("cache-failed-update", |session| {
+            ensure_started(session, "cache test").unwrap();
+            update(session, |state| {
+                state.ledger.tool_calls = 5;
+                Ok(())
+            })
+            .unwrap();
+            let failed: Result<()> = update(session, |state| {
+                state.ledger.tool_calls = 99;
+                anyhow::bail!("simulated closure failure")
+            });
+            assert!(failed.is_err());
+            assert_eq!(read(session).unwrap().unwrap().ledger.tool_calls, 5);
+            assert_eq!(
+                read_uncached(session, &path(session).unwrap())
+                    .unwrap()
+                    .ledger
+                    .tool_calls,
+                5
+            );
+        });
+    }
+
+    /// Deleting the checkpoint is observed despite a warm cache:
+    /// reads return `None` and reserve declines, as pre-cache.
+    #[test]
+    fn deleted_checkpoint_reads_none_despite_warm_cache() {
+        with_temp_home("cache-deleted", |session| {
+            ensure_started(session, "cache test").unwrap();
+            assert!(read(session).unwrap().is_some());
+            std::fs::remove_file(path(session).unwrap()).unwrap();
+            assert!(read(session).unwrap().is_none());
+            assert!(!reserve(session, "call-1", "httpflow").unwrap());
+        });
+    }
+
+    /// Crash/corruption resume: a torn primary still recovers
+    /// from `.bak` through the cache path, the recovered state is
+    /// what later transactions build on, and an unfinished
+    /// (indeterminate) receipt survives the round trip.
+    #[test]
+    fn corrupt_primary_recovers_from_backup_through_cache() {
+        with_temp_home("cache-corrupt-primary", |session| {
+            ensure_started(session, "cache test").unwrap();
+            reserve(session, "call-1", "httpflow").unwrap();
+            update(session, |state| {
+                state.ledger.tool_calls = 41;
+                Ok(())
+            })
+            .unwrap();
+            // `.bak` now holds the pre-update state (tool_calls
+            // from the reserve); corrupt the primary in place.
+            let checkpoint = path(session).unwrap();
+            let calls_before = read_uncached(session, &checkpoint)
+                .unwrap()
+                .ledger
+                .tool_calls;
+            assert_eq!(calls_before, 41);
+            std::fs::write(&checkpoint, b"{torn").unwrap();
+
+            let recovered = read(session).unwrap().unwrap();
+            assert_ne!(
+                recovered.ledger.tool_calls, 41,
+                "recovery must come from the backup, not the cache"
+            );
+            assert!(
+                recovered
+                    .calls
+                    .get("call-1")
+                    .is_some_and(|receipt| !receipt.finished),
+                "indeterminate receipt must survive recovery"
+            );
+            // Second read (cache-served recovered state) agrees,
+            // and a transaction builds on the recovered state.
+            assert_eq!(
+                read(session).unwrap().unwrap().ledger.tool_calls,
+                recovered.ledger.tool_calls
+            );
+            observe(session, "call-1", "httpflow", &json!({}), "ok", false, 3).unwrap();
+            assert!(
+                read(session)
+                    .unwrap()
+                    .unwrap()
+                    .calls
+                    .get("call-1")
+                    .is_some_and(|receipt| receipt.finished)
+            );
+        });
     }
 }

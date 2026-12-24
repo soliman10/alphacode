@@ -38,9 +38,46 @@ export interface ToolCall {
   id: string;
   name: string;
   args: Record<string, unknown>;
+  /** Executed by the GUI bridge directly rather than an agent/server process. */
+  guiDirect?: boolean;
   result?: string;
   status: 'pending' | 'running' | 'done' | 'error';
   durationMs?: number;
+  metadata?: Record<string, unknown>;
+}
+
+function boundedValueEqual(left: unknown, right: unknown, budget: { remaining: number }, depth: number): boolean {
+  if (left === right) return true;
+  if (depth > 4 || budget.remaining-- <= 0) return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length || left.length > budget.remaining) {
+      return false;
+    }
+    return left.every((value, index) => boundedValueEqual(value, right[index], budget, depth + 1));
+  }
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return false;
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  let leftCount = 0;
+  for (const key in leftRecord) {
+    if (!Object.hasOwn(leftRecord, key)) continue;
+    if (++leftCount > budget.remaining || !Object.hasOwn(rightRecord, key)
+      || !boundedValueEqual(leftRecord[key], rightRecord[key], budget, depth + 1)) return false;
+  }
+  let rightCount = 0;
+  for (const key in rightRecord) {
+    if (Object.hasOwn(rightRecord, key) && ++rightCount > budget.remaining) return false;
+  }
+  return leftCount === rightCount;
+}
+
+function boundedRecordEqual(
+  left: Record<string, unknown> | undefined,
+  right: Record<string, unknown> | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return boundedValueEqual(left, right, { remaining: 512 }, 0);
 }
 
 /** Retain unchanged tool output without serializing potentially megabytes of logs. */
@@ -54,7 +91,8 @@ export function reconcileToolCalls(previous: ToolCall[] | undefined, incoming: T
     const old = previous[index];
     if (old && old.id === tool.id && old.name === tool.name && old.status === tool.status
       && old.result === tool.result && old.durationMs === tool.durationMs
-      && (old.args === tool.args || JSON.stringify(old.args) === JSON.stringify(tool.args))) {
+      && boundedRecordEqual(old.metadata, tool.metadata)
+      && boundedRecordEqual(old.args, tool.args)) {
       tools?.push(old);
       continue;
     }
@@ -119,6 +157,18 @@ export interface WorkflowState {
   agents: AgentStatus[];
   plan: string;
   swarmMessages?: SwarmMessageItem[];
+}
+
+export interface WorkspaceArtifact {
+  path: string;
+  workingDir: string;
+  /** Conversation that requested or received this deliverable. Missing on legacy records. */
+  chatId?: string;
+  /** Assistant message that produced or handed off this file. Missing on legacy records. */
+  messageId?: string;
+  updatedAt: number;
+  kind: 'report' | 'image' | 'file';
+  source: 'saved-output' | 'assistant-deliverable' | 'workflow-output';
 }
 
 export interface BackendSession {
@@ -209,6 +259,8 @@ export interface CapabilityMcpDescriptor {
   error?: string | null;
   /** Env variable names only. Values never cross the bridge. */
   env_keys?: string[];
+  /** HTTP header names only. Values never cross the bridge. */
+  header_keys?: string[];
   shared?: boolean;
 }
 
@@ -238,9 +290,12 @@ export interface McpEnvRowPayload {
 }
 
 export interface McpServerDraftPayload {
+  transport: 'stdio' | 'http';
+  url?: string;
   command: string;
   args: string[];
   env: McpEnvRowPayload[];
+  headers: McpEnvRowPayload[];
   shared: boolean;
   enabled: boolean;
 }
@@ -526,6 +581,7 @@ export interface RunToolResult {
   tool: string;
   title?: string;
   output: string;
+  images?: { media_type: string; data: string; label?: string }[];
   metadata?: Record<string, unknown>;
   duration_ms: number;
   working_dir?: string;
@@ -763,6 +819,14 @@ class BridgeService {
   private lastAssistantText = '';
   private lastAssistantThinking: string | undefined;
   private lastAssistantStreaming: boolean | null = null;
+  // One entry per agent reply block in the active turn. A tool call starts a
+  // new block, so each agent output renders as its own message bubble.
+  private assistantSegments: Array<{
+    id: string;
+    text: string;
+    thinking?: string;
+    thinkingActive?: boolean;
+  }> = [];
   private statusSeq = 0;
   private minValidStatusSeq = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -781,6 +845,10 @@ class BridgeService {
   >();
 
   private messageHandlers = new Set<MessageHandler>();
+  // Latest coalesced streaming update awaiting its animation frame
+  // (see emitMessage).
+  private pendingMessage: ChatMessage | null = null;
+  private pendingMessageFrame: number | null = null;
   private statusHandlers = new Set<StatusHandler>();
   private workflowRequested = false;
   private workflowDetailed = false;
@@ -791,6 +859,8 @@ class BridgeService {
   private taskSources: TaskSource[] = [];
   private taskPlanText?: string;
   private modelSnapshot = '';
+  private capabilitiesSnapshot = '';
+  private providersSnapshot = '';
   private pendingEffort: { id: string; effort: string } | null = null;
   private sessionsSnapshot = '';
   private storedSessionsSnapshot = '';
@@ -852,6 +922,7 @@ class BridgeService {
   }
 
   private workspaceFileCache?: WorkspaceFileCache;
+  private workspaceSearchCache = new Map<string, WorkspaceFileCache>();
   // Normalize only visited paths, once per immutable workspace snapshot.
   // Weak keys let expired snapshots and their search indexes be collected.
   private workspaceSearchPaths = new WeakMap<string[], string[]>();
@@ -912,6 +983,8 @@ class BridgeService {
         this.sessionsSnapshot = '';
         this.storedSessionsSnapshot = '';
         this.modelSnapshot = '';
+        this.capabilitiesSnapshot = '';
+        this.providersSnapshot = '';
 
         // Bind the chat before any stateful request. The backend records the
         // workspace here so status/prompt calls arrive already attached to it.
@@ -1054,6 +1127,57 @@ class BridgeService {
     }, delay + Math.floor(Math.random() * delay * 0.2));
   }
 
+  // Streaming assistant updates can arrive far faster than the display
+  // refreshes; each one used to notify subscribers synchronously and
+  // re-render the transcript. Coalesce them to one emit per animation
+  // frame, keeping only the latest update for the streaming bubble.
+  // Anything terminal or non-streaming (completion, failure, a retired
+  // reply segment, a user/steer message) flushes immediately, and a
+  // pending update is always delivered before a later message so emit
+  // order is preserved. Without requestAnimationFrame (tests, non-DOM
+  // hosts) every emit is immediate, as before.
+  private discardPendingMessage() {
+    if (this.pendingMessageFrame !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.pendingMessageFrame);
+    }
+    this.pendingMessageFrame = null;
+    this.pendingMessage = null;
+  }
+
+  private flushPendingMessage() {
+    const pending = this.pendingMessage;
+    this.discardPendingMessage();
+    if (pending) this.notify(this.messageHandlers, h => h(pending));
+  }
+
+  private emitMessage(message: ChatMessage) {
+    const streaming = message.role === 'assistant' && message.isStreaming === true &&
+      !message.completed && !message.failureDetail;
+    if (!streaming || typeof requestAnimationFrame !== 'function') {
+      // A terminal update for the same bubble supersedes its pending
+      // streaming update; anything else must not overtake it.
+      if (this.pendingMessage && this.pendingMessage.id === message.id &&
+          this.pendingMessage.sessionId === message.sessionId) {
+        this.discardPendingMessage();
+      } else {
+        this.flushPendingMessage();
+      }
+      this.notify(this.messageHandlers, h => h(message));
+      return;
+    }
+    if (this.pendingMessage && (this.pendingMessage.id !== message.id ||
+        this.pendingMessage.sessionId !== message.sessionId)) {
+      this.flushPendingMessage();
+    }
+    this.pendingMessage = message;
+    if (this.pendingMessageFrame === null) {
+      this.pendingMessageFrame = requestAnimationFrame(() => {
+        this.pendingMessageFrame = null;
+        this.flushPendingMessage();
+      });
+    }
+  }
+
   private notify<T>(handlers: Set<T>, deliver: (handler: T) => void) {
     // A broken view must not stop later subscribers or interrupt transport
     // cleanup, reconnect scheduling, and the rest of a backend update.
@@ -1072,6 +1196,7 @@ class BridgeService {
     if (s === 'disconnected') {
       this.publishMetrics(emptyMetrics());
       this.workspaceFileCache = undefined;
+      this.workspaceSearchCache.clear();
       if (this.workflowRequested) this.resetWorkflow();
     }
     this.notify(this.statusHandlers, h => h(s));
@@ -1125,6 +1250,7 @@ class BridgeService {
     this.lastAssistantTools = undefined;
     this.lastAssistantImages = undefined;
     this.lastAssistantStreaming = false;
+    this.assistantSegments = [];
   }
 
   setActiveSessionId(sessionId: string) {
@@ -1222,7 +1348,11 @@ class BridgeService {
     if (this.pollingTimer) {
       clearTimeout(this.pollingTimer);
     }
-    const delay = delayMs ?? ((this.isBusy && !this.liveUpdatesSupported) ? 160 : this.workflowDetailed ? 1500 : 3200);
+    // Busy turns need fast polls because the bridge reports live reply/tool
+    // state through status snapshots (not a separate pushed delta stream).
+    // Backing off to 3.2s once a live_status snapshot is seen makes the UI look
+    // frozen ("Preparing a reply…") even though the agent is already working.
+    const delay = delayMs ?? (this.isBusy ? 160 : this.workflowDetailed ? 1500 : 3200);
     this.pollingTimer = setTimeout(() => {
       this.pollStatus();
       this.scheduleNextPoll();
@@ -1251,23 +1381,21 @@ class BridgeService {
     this.isBusy = false;
     this.lastAssistantStreaming = false;
     if (!this.activeAssistantMsgId) return;
-    this.notify(this.messageHandlers, h =>
-      h({
-        id: this.activeAssistantMsgId!,
-        sessionId: this.activeSessionId,
-        role: 'assistant',
-        content: this.lastAssistantText.trim()
-          ? [this.lastAssistantText.trimEnd(), '⚠️ ' + message].join('\n\n')
-          : '⚠️ ' + message,
-        failureDetail: message,
-        toolCalls: this.lastAssistantTools,
-        images: this.lastAssistantImages,
-        timestamp: Date.now(),
-        isStreaming: false,
-        workDurationMs: this.turnTiming.durationMs ?? undefined,
-        workOutcome: this.turnTiming.outcome ?? undefined,
-      }),
-    );
+    this.emitMessage({
+      id: this.activeAssistantMsgId!,
+      sessionId: this.activeSessionId,
+      role: 'assistant',
+      content: this.lastAssistantText.trim()
+        ? [this.lastAssistantText.trimEnd(), '⚠️ ' + message].join('\n\n')
+        : '⚠️ ' + message,
+      failureDetail: message,
+      toolCalls: this.lastAssistantTools,
+      images: this.lastAssistantImages,
+      timestamp: Date.now(),
+      isStreaming: false,
+      workDurationMs: this.turnTiming.durationMs ?? undefined,
+      workOutcome: this.turnTiming.outcome ?? undefined,
+    });
   }
 
   private handleBackendResponse(data: Record<string, unknown>) {
@@ -1617,7 +1745,7 @@ class BridgeService {
         mcpServers = (data.mcp as unknown[]).map(String);
       }
 
-      this.capabilities = {
+      const nextCapabilities: CapabilitiesInfo = {
         tools,
         toolDefinitions,
         skills,
@@ -1626,7 +1754,14 @@ class BridgeService {
         mcpConfigured,
         mcpConfigPath,
       };
-      this.notify(this.capabilitiesHandlers, h => h(this.capabilities));
+      // Same snapshot guard as model/sessions: an unchanged catalog keeps
+      // its identity and does not re-render every subscriber.
+      const capabilitiesSnapshot = JSON.stringify(nextCapabilities);
+      if (capabilitiesSnapshot !== this.capabilitiesSnapshot) {
+        this.capabilitiesSnapshot = capabilitiesSnapshot;
+        this.capabilities = nextCapabilities;
+        this.notify(this.capabilitiesHandlers, h => h(this.capabilities));
+      }
     }
 
     // Slash commands catalog
@@ -1686,8 +1821,12 @@ class BridgeService {
 
     // Providers
     if (Array.isArray(data.providers)) {
-      this.providersList = data.providers as ProviderDescriptor[];
-      this.notify(this.providersHandlers, h => h(this.providersList));
+      const providersSnapshot = JSON.stringify(data.providers);
+      if (providersSnapshot !== this.providersSnapshot) {
+        this.providersSnapshot = providersSnapshot;
+        this.providersList = data.providers as ProviderDescriptor[];
+        this.notify(this.providersHandlers, h => h(this.providersList));
+      }
     }
 
     // Provider connection
@@ -1934,6 +2073,7 @@ class BridgeService {
       sessionsList.find(s => String(s.id || '') === this.activeSessionId) ??
       (this.activeSessionId === '__companion__' ? sessionsList[0] : undefined);
     const effectiveBusy = isOwnedActive ? ownedBusy : activeBackendSession?.state === 'working';
+    const wasBusy = this.isBusy;
     if (isOwnedActive && !effectiveBusy && this.turnTiming.startedAt !== null && !data.input_request) {
       this.publishTurnTiming({ owned_busy: false,
         turn_duration_ms: Math.max(0, Date.now() - this.turnTiming.startedAt),
@@ -1985,6 +2125,9 @@ class BridgeService {
               args: argsObj,
               result: combined,
               status: (t.status as ToolCall['status']) || 'running',
+              metadata: t.metadata && typeof t.metadata === 'object' && !Array.isArray(t.metadata)
+                ? t.metadata as Record<string, unknown>
+                : undefined,
             };
           })
         : undefined);
@@ -1998,9 +2141,18 @@ class BridgeService {
         ? imageDataToSources(data.side_pane_images, data.generated_images).map(source => source.dataUrl ?? source.path!)
         : [];
 
-    // Use backend-isolated current-turn `live_reply` when available so previous turns never leak into the active bubble.
+    // Use backend-isolated current-turn reply blocks when available so each
+    // agent output is its own message and previous turns never leak in.
+    const rawReplySegments = isOwnedActive && Array.isArray(data.live_replies)
+      ? (data.live_replies as unknown[]).filter((segment): segment is string => typeof segment === 'string')
+      : undefined;
+    const assistantSegmentsPayload = rawReplySegments && rawReplySegments.some(segment => segment.trim())
+      ? rawReplySegments
+      : undefined;
     let assistantText = '';
-    if (isOwnedActive && typeof data.live_reply === 'string') {
+    if (assistantSegmentsPayload && assistantSegmentsPayload.length > 0) {
+      assistantText = assistantSegmentsPayload[assistantSegmentsPayload.length - 1];
+    } else if (isOwnedActive && typeof data.live_reply === 'string') {
       assistantText = data.live_reply;
     } else if (reply.trim()) {
       const lastAlphaIdx = reply.lastIndexOf('\nAlphaCode\n');
@@ -2012,6 +2164,9 @@ class BridgeService {
         assistantText = reply;
       }
     }
+    const segmentTexts = assistantSegmentsPayload && assistantSegmentsPayload.length > 0
+      ? assistantSegmentsPayload
+      : assistantText ? [assistantText] : [];
 
     const ownedError = isOwnedActive && typeof data.owned_error === 'string' ? data.owned_error.trim() : '';
     const statusDetail =
@@ -2027,6 +2182,62 @@ class BridgeService {
         : '';
     const turnError = !effectiveBusy ? ownedError || sessionDetailError : '';
     const completed = isOwnedActive && !effectiveBusy && !turnError && data.owned_completed === true;
+
+    // A new turn always starts a fresh reply block. This also holds when a
+    // turn starts without going through sendMessage (reconnect or another client).
+    if (effectiveBusy && (this.lastAssistantStreaming === false || (!wasBusy && this.lastAssistantStreaming !== true))) {
+      this.assistantSegments = [];
+      this.activeAssistantMsgId = crypto.randomUUID();
+      this.lastAssistantSignature = '';
+    }
+
+    // A retry rollback clears the backend reply; start fresh blocks after it.
+    if (rawReplySegments && rawReplySegments.length === 0 && this.assistantSegments.length > 0) {
+      this.assistantSegments = [];
+      this.activeAssistantMsgId = crypto.randomUUID();
+      this.lastAssistantSignature = '';
+    }
+
+    const retiredSegments: Array<{ id: string; text: string; thinking?: string }> = [];
+    if (segmentTexts.length > 0) {
+      if (this.assistantSegments.length === 0) {
+        const id = this.activeAssistantMsgId ?? crypto.randomUUID();
+        this.activeAssistantMsgId = id;
+        this.assistantSegments.push({ id, text: '' });
+      }
+      while (this.assistantSegments.length < segmentTexts.length) {
+        const previous = this.assistantSegments[this.assistantSegments.length - 1];
+        retiredSegments.push({
+          id: previous.id,
+          text: previous.text,
+          // The backend publishes one turn-wide live thought string. It only
+          // belongs to the active reply block, so never copy it to a block
+          // retired by a tool boundary.
+          thinking: '',
+        });
+        this.assistantSegments.push({ id: crypto.randomUUID(), text: '' });
+      }
+      if (this.assistantSegments.length > segmentTexts.length) {
+        this.assistantSegments.splice(segmentTexts.length);
+      }
+      for (let i = 0; i < segmentTexts.length; i++) {
+        this.assistantSegments[i].text = segmentTexts[i];
+      }
+      const activeSegment = this.assistantSegments[this.assistantSegments.length - 1];
+      activeSegment.thinking = thinkingText;
+      activeSegment.thinkingActive = thinkingActive;
+      this.activeAssistantMsgId = activeSegment.id;
+    }
+
+    // Keep the active block's thought summary off every completed block in
+    // the same tool-separated turn. Those rows must not inherit current-turn
+    // reasoning just because a later status snapshot repeats it.
+    if (this.assistantSegments.length > 1) {
+      for (const segment of this.assistantSegments.slice(0, -1)) {
+        segment.thinking = undefined;
+        segment.thinkingActive = false;
+      }
+    }
 
     // Matching snapshots may omit unchanged fields. Explicit empty arrays
     // are still authoritative, as is an explicitly cleared live reply.
@@ -2047,27 +2258,38 @@ class BridgeService {
         : (typeof data.owned_session_id === 'string' && data.owned_session_id.trim()) || this.activeSessionId
       : this.activeSessionId;
 
+    for (const segment of retiredSegments) {
+      this.emitMessage({
+        id: segment.id,
+        sessionId: msgSessionId,
+        role: 'assistant',
+        content: segment.text,
+        thinking: segment.thinking,
+        timestamp: Date.now(),
+        isStreaming: false,
+      });
+    }
+
     const hasAnything = Boolean(
       displayContent.trim() || thinkingText || (toolCalls && toolCalls.length > 0) || images.length > 0,
     );
     if (!hasAnything && !effectiveBusy) {
       if (this.activeAssistantMsgId && this.lastAssistantStreaming === true) {
         this.lastAssistantStreaming = false;
-        this.notify(this.messageHandlers, h =>
-          h({
-            id: this.activeAssistantMsgId!,
-            sessionId: msgSessionId,
-            role: 'assistant',
-            content: '',
-            timestamp: Date.now(),
-            isStreaming: false,
-          }),
-        );
+        this.emitMessage({
+          id: this.activeAssistantMsgId!,
+          sessionId: msgSessionId,
+          role: 'assistant',
+          content: '',
+          timestamp: Date.now(),
+          isStreaming: false,
+        });
       }
       return;
     }
 
     const signature = JSON.stringify({
+      activeId: this.activeAssistantMsgId,
       thinkingActive,
       effectiveBusy,
       completed,
@@ -2086,11 +2308,6 @@ class BridgeService {
       this.lastAssistantStreaming === effectiveBusy
     ) {
       return;
-    }
-
-    if (effectiveBusy && this.lastAssistantStreaming === false) {
-      this.activeAssistantMsgId = crypto.randomUUID();
-      this.lastAssistantSignature = '';
     }
 
     if (!this.activeAssistantMsgId) {
@@ -2122,7 +2339,7 @@ class BridgeService {
       workOutcome: !effectiveBusy ? this.turnTiming.outcome ?? undefined : undefined,
     };
 
-    this.notify(this.messageHandlers, h => h(assistantMsg));
+    this.emitMessage(assistantMsg);
   }
 
   sendMessage(content: string, model: string, effort: string, images?: PromptImage[]): ChatMessage {
@@ -2152,27 +2369,31 @@ class BridgeService {
       images: images?.map(([mime, data]) => `data:${mime};base64,${data}`),
     };
 
-    this.notify(this.messageHandlers, h => h(userMsg));
+    this.emitMessage(userMsg);
 
     this.resetAssistantSnapshot();
     this.submittedPromptId = undefined;
+    // Drop any reply segments left over from a previous turn so a follow-up
+    // or queued message starts its own fresh assistant bubble instead of
+    // merging into a still-streaming earlier bubble.
+    this.assistantSegments = [];
     this.activeAssistantMsgId = crypto.randomUUID();
     this.lastAssistantStreaming = true;
     this.minValidStatusSeq = this.statusSeq;
     this.isBusy = true;
     this.publishTurnTiming({ owned_busy: true, turn_started_epoch_ms: Date.now() });
 
-    // Emit immediate streaming placeholder so typing/thinking animation starts on keypress
-    this.notify(this.messageHandlers, h =>
-      h({
-        id: this.activeAssistantMsgId!,
-        sessionId: targetSessionId,
-        role: 'assistant',
-        content: '',
-        timestamp: Date.now(),
-        isStreaming: true,
-      }),
-    );
+    // Emit a streaming placeholder so the typing/thinking animation starts
+    // on keypress; emitMessage paints it on the next frame, merged with
+    // any first token that beats the frame.
+    this.emitMessage({
+      id: this.activeAssistantMsgId!,
+      sessionId: targetSessionId,
+      role: 'assistant',
+      content: '',
+      timestamp: Date.now(),
+      isStreaming: true,
+    });
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       const id = 'prompt-' + crypto.randomUUID();
@@ -2221,6 +2442,7 @@ class BridgeService {
     // Show the pick at once; it is confirmed in the background and rolled back if refused.
     const before = this.modelInfo;
     const optimistic = sessionId === this.activeSessionId;
+    const switchSequence = optimistic ? ++this.modelSwitchSequence : this.modelSwitchSequence;
     if (optimistic) {
       const option = before.modelOptions?.find(o => o.id === model);
       this.pendingPreferredModel = { id: sessionId, model };
@@ -2232,21 +2454,40 @@ class BridgeService {
       action: 'model', session_id: sessionId, model,
       value: route ? [route.provider, route.method] : undefined,
     }).then(result => {
-      this.rememberModel(model, route);
+      // An older acknowledgement may arrive after a newer optimistic pick.
+      // Do not let that stale success replace the preference for the latest
+      // active choice.
+      if (!optimistic || switchSequence === this.modelSwitchSequence) {
+        this.rememberModel(model, route);
+      }
       return result;
     });
     const done = this.preferredApplyInFlight ? this.preferredApplyInFlight.then(send) : send();
     return done
       .catch(error => {
+        // Several optimistic picks can be in flight at once. An older failure
+        // must not roll the UI back over a newer selection. When the newest
+        // pick fails, restore its snapshot temporarily and request fresh
+        // status so an earlier queued pick (if it succeeded) becomes visible.
         if (optimistic && this.activeSessionId === sessionId) {
-          this.modelInfo = before;
-          this.modelSnapshot = JSON.stringify(before);
-          this.notify(this.modelInfoHandlers, h => h(before));
+          if (switchSequence === this.modelSwitchSequence) {
+            this.modelInfo = before;
+            this.modelSnapshot = JSON.stringify(before);
+            this.notify(this.modelInfoHandlers, h => h(before));
+            if (this.pendingPreferredModel?.id === sessionId && this.pendingPreferredModel.model === model) {
+              this.pendingPreferredModel = null;
+            }
+          }
+          // Also refresh after superseded failures. The pending preferred-model
+          // mask keeps status from reverting a newer optimistic selection.
+          this.pollStatus();
         }
         throw error;
       })
       .finally(() => {
-        if (this.pendingPreferredModel?.id === sessionId && this.pendingPreferredModel.model === model) {
+        if (switchSequence === this.modelSwitchSequence
+          && this.pendingPreferredModel?.id === sessionId
+          && this.pendingPreferredModel.model === model) {
           this.pendingPreferredModel = null;
         }
       });
@@ -2257,6 +2498,8 @@ class BridgeService {
   private preferenceApplied = new Set<string>();
   private preferredApplyInFlight: Promise<void> | null = null;
   private pendingPreferredModel: { id: string; model: string } | null = null;
+  private modelSwitchSequence = 0;
+  private effortSwitchSequence = 0;
 
   private rememberModel(model: string, route?: ModelRouteOption) {
     const pick: PreferredModel = { model, ...(route ? { route: { provider: route.provider, method: route.method } } : {}) };
@@ -2283,6 +2526,7 @@ class BridgeService {
   private sendPreferredModel(id: string, before: ModelInfo) {
     const pick = this.preferredModel;
     if (!pick) return;
+    const preferredSwitchSequence = this.modelSwitchSequence;
     this.preferenceApplied.add(id);
     const option = this.modelInfo.modelOptions?.find(o => o.id === pick.model);
     const route = pick.route && option?.routes?.some(r => r.provider === pick.route?.provider && r.method === pick.route?.method)
@@ -2299,15 +2543,22 @@ class BridgeService {
       value: route ? [route.provider, route.method] : undefined,
     }).then(() => undefined).catch(error => {
       console.warn('Could not apply the preferred model', error);
-      if (this.pendingPreferredModel?.id === id) this.pendingPreferredModel = null;
-      if (this.activeSessionId === id) {
+      const stillOwnsOptimisticModel = preferredSwitchSequence === this.modelSwitchSequence
+        && this.pendingPreferredModel?.id === id
+        && this.pendingPreferredModel.model === pick.model;
+      if (stillOwnsOptimisticModel) this.pendingPreferredModel = null;
+      if (this.activeSessionId === id && stillOwnsOptimisticModel) {
         this.modelInfo = before;
         this.modelSnapshot = JSON.stringify(before);
         this.notify(this.modelInfoHandlers, h => h(before));
         this.pollStatus();
       }
     }).finally(() => {
-      if (this.pendingPreferredModel?.id === id) this.pendingPreferredModel = null;
+      if (preferredSwitchSequence === this.modelSwitchSequence
+        && this.pendingPreferredModel?.id === id
+        && this.pendingPreferredModel.model === pick.model) {
+        this.pendingPreferredModel = null;
+      }
       if (this.preferredApplyInFlight === apply) this.preferredApplyInFlight = null;
     });
     this.preferredApplyInFlight = apply;
@@ -2318,6 +2569,7 @@ class BridgeService {
     // backend confirms, and the old level comes back if it refuses.
     const before = this.modelInfo;
     const optimistic = sessionId === this.activeSessionId;
+    const switchSequence = optimistic ? ++this.effortSwitchSequence : this.effortSwitchSequence;
     if (optimistic) {
       this.pendingEffort = { id: sessionId, effort };
       this.modelInfo = { ...before, effort };
@@ -2327,14 +2579,22 @@ class BridgeService {
     return this.changeModelSettings({ action: 'effort', session_id: sessionId, effort })
       .catch(error => {
         if (optimistic && this.activeSessionId === sessionId) {
-          this.modelInfo = { ...this.modelInfo, effort: before.effort };
-          this.modelSnapshot = JSON.stringify(this.modelInfo);
-          this.notify(this.modelInfoHandlers, h => h(this.modelInfo));
+          if (switchSequence === this.effortSwitchSequence) {
+            this.modelInfo = { ...this.modelInfo, effort: before.effort };
+            this.modelSnapshot = JSON.stringify(this.modelInfo);
+            this.notify(this.modelInfoHandlers, h => h(this.modelInfo));
+            if (this.pendingEffort?.id === sessionId && this.pendingEffort.effort === effort) {
+              this.pendingEffort = null;
+            }
+          }
+          this.pollStatus();
         }
         throw error;
       })
       .finally(() => {
-        if (this.pendingEffort?.id === sessionId) this.pendingEffort = null;
+        if (switchSequence === this.effortSwitchSequence
+          && this.pendingEffort?.id === sessionId
+          && this.pendingEffort.effort === effort) this.pendingEffort = null;
       });
   }
 
@@ -2618,17 +2878,32 @@ class BridgeService {
     return { diff: response.diff ?? '', status: response.status ?? '' };
   }
 
-  listWorkspaceEntries(workingDir = this.activeWorkingDir, refresh = false): Promise<WorkspaceEntries> {
+  async startDictation(): Promise<{ ok?: boolean; error?: string }> {
+    return this.request({ action: 'dictation_start' });
+  }
+
+  async stopDictation(): Promise<{ ok?: boolean; text?: string; error?: string }> {
+    return this.request({ action: 'dictation_stop' });
+  }
+
+  async pollDictation(): Promise<{ ok?: boolean; text?: string; running?: boolean; error?: string }> {
+    return this.request({ action: 'dictation_poll' });
+  }
+
+  listWorkspaceEntries(workingDir = this.activeWorkingDir, refresh = false, query?: string): Promise<WorkspaceEntries> {
     const sessionId = this.activeSessionId;
-    const key = workingDir || sessionId;
-    const existing = this.workspaceFileCache;
+    const normalizedQuery = query?.trim().toLowerCase().replace(/\\/g, '/');
+    const key = `${workingDir || sessionId}${normalizedQuery ? `\nsearch:${normalizedQuery}` : ''}`;
+    const existing = normalizedQuery
+      ? this.workspaceSearchCache.get(key)
+      : this.workspaceFileCache;
     if (!refresh && existing?.key === key && Date.now() < existing.expires) return existing.promise;
 
     const entry: WorkspaceFileCache = {
       key,
       expires: Infinity,
       promise: this.request<{ files?: string[]; folders?: string[]; limited?: boolean }>(
-        { action: 'files', working_dir: workingDir || undefined, session_id: sessionId },
+        { action: 'files', working_dir: workingDir || undefined, session_id: sessionId, query: normalizedQuery || undefined },
         10000,
       ).then(response => {
         entry.expires = Date.now() + 3000;
@@ -2638,19 +2913,42 @@ class BridgeService {
           limited: response.limited === true,
         };
       }).catch(error => {
-        if (this.workspaceFileCache === entry) this.workspaceFileCache = undefined;
+        if (normalizedQuery) {
+          if (this.workspaceSearchCache.get(key) === entry) this.workspaceSearchCache.delete(key);
+        } else if (this.workspaceFileCache === entry) {
+          this.workspaceFileCache = undefined;
+        }
         throw error;
       }),
     };
-    this.workspaceFileCache = entry;
+    if (normalizedQuery) {
+      this.workspaceSearchCache.set(key, entry);
+      for (const [cachedKey, cachedEntry] of this.workspaceSearchCache) {
+        if (cachedKey !== key && cachedEntry.expires !== Infinity && Date.now() >= cachedEntry.expires) {
+          this.workspaceSearchCache.delete(cachedKey);
+        }
+      }
+      while (this.workspaceSearchCache.size > 16) {
+        const oldestKey = this.workspaceSearchCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.workspaceSearchCache.delete(oldestKey);
+      }
+    } else {
+      this.workspaceFileCache = entry;
+    }
     return entry.promise;
   }
 
   async fetchFiles(query: string, workingDir: string, limit = 100): Promise<string[]> {
     if (limit <= 0) return [];
-    const { files } = await this.listWorkspaceEntries(workingDir);
+    const entries = await this.listWorkspaceEntries(workingDir);
+    const { files } = entries;
     const needle = query.toLowerCase().trim().replace(/\\/g, '/');
     if (!needle) return files.slice(0, limit);
+    if (entries.limited && needle.length >= 2) {
+      const searched = await this.listWorkspaceEntries(workingDir, false, needle);
+      return searched.files.slice(0, limit);
+    }
     let normalized = this.workspaceSearchPaths.get(files);
     if (!normalized) {
       normalized = [];
@@ -2678,13 +2976,13 @@ class BridgeService {
     throw new Error('The folder picker did not return a path.');
   }
 
-  async previewMedia(path: string, workingDir: string, signal?: AbortSignal): Promise<Blob> {
+  async previewMedia(path: string, workingDir: string, signal?: AbortSignal, sessionId?: string | null): Promise<Blob> {
     if (signal?.aborted) throw new DOMException('Preview cancelled', 'AbortError');
     const result = await this.request<{ mime: string; data: string }>({
       action: 'preview_media',
       path: path.replace(/\\/g, '/'),
       working_dir: workingDir,
-      session_id: this.activeSessionId,
+      session_id: sessionId === undefined ? this.activeSessionId : sessionId || undefined,
     }, 30000, signal);
     if (signal?.aborted) throw new DOMException('Preview cancelled', 'AbortError');
     const binary = atob(result.data);
@@ -2692,7 +2990,62 @@ class BridgeService {
     for (let offset = 0; offset < bytes.length; offset++) {
       bytes[offset] = binary.charCodeAt(offset);
     }
-    return new Blob([bytes], { type: result.mime });
+    return new Blob([bytes.buffer as ArrayBuffer], { type: result.mime });
+  }
+
+  async workspaceFileSize(path: string, workingDir: string, signal?: AbortSignal): Promise<number> {
+    if (signal?.aborted) throw new DOMException('Metadata lookup cancelled', 'AbortError');
+    const result = await this.request<{ file_size: number }>({
+      action: 'workspace_file_metadata',
+      path: path.replace(/\\/g, '/'),
+      working_dir: workingDir,
+    }, 30000, signal);
+    if (signal?.aborted) throw new DOMException('Metadata lookup cancelled', 'AbortError');
+    if (!Number.isSafeInteger(result.file_size) || result.file_size <= 0 || result.file_size > 64 * 1024 * 1024) {
+      throw new Error('This file is empty or exceeds the 64 MiB chat attachment limit.');
+    }
+    return result.file_size;
+  }
+
+  async downloadWorkspaceFile(
+    path: string,
+    workingDir: string,
+    signal?: AbortSignal,
+    onProgress?: (received: number, total: number) => void,
+  ): Promise<Blob> {
+    if (signal?.aborted) throw new DOMException('Download cancelled', 'AbortError');
+    const chunkBytes = 1024 * 1024;
+    let offset = 0;
+    let expectedSize: number | undefined;
+    const chunks: Uint8Array[] = [];
+    while (expectedSize === undefined || offset < expectedSize) {
+      if (signal?.aborted) throw new DOMException('Download cancelled', 'AbortError');
+      const result = await this.request<{ data: string; file_size: number; offset: number }>({
+        action: 'download_workspace_file',
+        path: path.replace(/\\/g, '/'),
+        working_dir: workingDir,
+        session_id: this.activeSessionId,
+        offset,
+        byte_count: chunkBytes,
+      }, 30000, signal);
+      if (signal?.aborted) throw new DOMException('Download cancelled', 'AbortError');
+      if (!Number.isSafeInteger(result.file_size) || result.file_size < 0 || result.file_size > 128 * 1024 * 1024 || result.offset !== offset) {
+        throw new Error('The workspace returned an invalid file download chunk.');
+      }
+      if (expectedSize !== undefined && result.file_size !== expectedSize) throw new Error('The file changed while it was downloading. Try again.');
+      expectedSize = result.file_size;
+      const binary = atob(result.data);
+      const bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < bytes.length; index++) bytes[index] = binary.charCodeAt(index);
+      if (bytes.length > chunkBytes || offset + bytes.length > expectedSize || (bytes.length === 0 && offset < expectedSize)) {
+        throw new Error('The workspace returned an incomplete file download chunk.');
+      }
+      chunks.push(bytes);
+      offset += bytes.length;
+      onProgress?.(offset, expectedSize);
+    }
+    if (expectedSize === 0) onProgress?.(0, 0);
+    return new Blob(chunks.map(chunk => chunk.buffer as ArrayBuffer), { type: 'application/octet-stream' });
   }
 
   async readFile(path: string, workingDir = this.activeWorkingDir): Promise<string> {
@@ -2727,20 +3080,21 @@ class BridgeService {
     return { path: String(res.path), bytes_written: Number(res.bytes_written ?? 0) };
   }
 
-  /** Send one base64 chunk of a CAD upload to the daemon's `save_upload`
+  /** Send one base64 chunk of a binary upload to the daemon's `save_upload`
    *  action. The composer drives the chunk loop; the daemon assembles the
    *  chunks in its per-session uploads directory and, on the final chunk,
    *  returns the absolute path the file was saved at. Bytes cross as
-   *  base64 and are never decoded as text, so binary formats (STL)
-   *  survive intact. */
+   *  base64 and are never decoded as text, so binary document and CAD
+   *  formats survive intact. */
   async saveUploadChunk(args: {
     fileName: string;
     uploadId: string;
     chunkIndex: number;
     chunkCount: number;
     data: string;
+    sessionId?: string;
   }): Promise<{ path?: string; bytes_written?: number; complete?: boolean }> {
-    return this.request<{ path?: string; bytes_written?: number; complete?: boolean }>(
+    const result = await this.request<{ ok?: boolean; error?: string; path?: string; bytes_written?: number; complete?: boolean }>(
       {
         action: 'save_upload',
         file_name: args.fileName,
@@ -2748,10 +3102,17 @@ class BridgeService {
         chunk_index: args.chunkIndex,
         chunk_count: args.chunkCount,
         data: args.data,
-        session_id: this.activeSessionId,
+        session_id: args.sessionId ?? this.activeSessionId,
       },
       120000,
     );
+    if (result.ok === false) throw new Error(result.error || 'The upload chunk could not be saved.');
+    return result;
+  }
+
+  /** Remove files for an upload the composer could not finish or confirm. */
+  async discardUpload(sessionId: string, uploadId: string): Promise<void> {
+    await this.request({ action: 'discard_upload', session_id: sessionId, upload_id: uploadId });
   }
 
   async createDir(path: string): Promise<{ path: string }> {
@@ -3029,6 +3390,21 @@ class BridgeService {
     );
   }
 
+  async stopDesktop(): Promise<{ ok?: boolean; message?: string; error?: string }> {
+    return this.request({
+      action: 'desktop_emergency_stop',
+      session_id: this.activeSessionId,
+    }, 10000);
+  }
+
+  async stopDesktopWatch(watchId: number): Promise<{ ok?: boolean; message?: string; error?: string }> {
+    return this.request({
+      action: 'desktop_watch_stop',
+      session_id: this.activeSessionId,
+      args: { watch_id: watchId },
+    }, 10000);
+  }
+
   async runRecon(tool: string, target: string, args?: Record<string, unknown>): Promise<RunToolResult> {
     return this.request<RunToolResult & Record<string, unknown>>(
       {
@@ -3134,6 +3510,10 @@ class BridgeService {
       action: 'reveal_path',
       path,
     });
+  }
+
+  async openPath(path: string): Promise<void> {
+    await this.request({ action: 'open_path', path });
   }
 
   getInitialMessages(): ChatMessage[] {
@@ -3279,7 +3659,7 @@ class BridgeService {
     // the server can still transition the pending entry.
     if (delivery === 'queued') this.steerMessages.set(entry.id, next);
     else this.steerMessages.delete(entry.id);
-    this.notify(this.messageHandlers, handler => handler(next));
+    this.emitMessage(next);
   }
 
   /** Queue a steering message into the active chat's running turn. The
@@ -3407,6 +3787,7 @@ class BridgeService {
       // A workspace change invalidates both settled and in-flight listings.
       // Returning quickly to the previous workspace must request fresh files.
       this.workspaceFileCache = undefined;
+      this.workspaceSearchCache.clear();
       this.activeWorkingDir = next;
       const wsPreferred = loadPreferredModel(
         typeof localStorage === 'undefined' ? undefined : localStorage,
@@ -3455,6 +3836,7 @@ class BridgeService {
     const bound = result.working_dir;
     if (typeof bound === 'string' && bound && bound !== this.activeWorkingDir) {
       this.workspaceFileCache = undefined;
+      this.workspaceSearchCache.clear();
       this.setActiveWorkingDir(bound);
     }
     return result;
@@ -3485,6 +3867,7 @@ class BridgeService {
     this.clearConnectionTimer();
     this.reconnectAttempts = 0;
     this.workspaceFileCache = undefined;
+    this.workspaceSearchCache.clear();
     this.stopPolling();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);

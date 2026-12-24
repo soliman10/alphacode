@@ -3,45 +3,66 @@
 
 use super::{ClientConnectionInfo, SessionAgents, SessionInterruptQueues, SwarmEvent, SwarmMember};
 use crate::alphacode_agent_runtime::{InterruptSignal, SoftInterruptSource};
+use crate::alphacode_app_core::agent::free_pool_rotation::free_pool_display_name;
+use crate::alphacode_provider_metadata::internal_model_display_name;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, atomic::AtomicU64};
 use tokio::sync::{RwLock, broadcast};
 
-/// Desktop pickers offer only routes that can be used with configured auth.
-/// Route-less single-provider runtimes already own their authenticated catalog.
-fn desktop_model_options(
-    catalog: crate::alphacode_provider_core::ModelCatalogSnapshot,
-) -> Vec<String> {
+/// Return raw model ids paired with their product-visible display label so
+/// route/provider matching stays on the internal id while the GUI only ever
+/// sees the label.
+fn desktop_model_pairs(
+    catalog: &crate::alphacode_provider_core::ModelCatalogSnapshot,
+) -> Vec<(String, String)> {
     let allowed: HashSet<&str> = catalog
         .model_routes
         .iter()
         .filter(|route| route.available)
         .map(|route| route.model.as_str())
         .collect();
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     catalog
         .available_models
-        .into_iter()
+        .iter()
         .filter(|model| {
             !model.trim().is_empty()
                 && (catalog.model_routes.is_empty() || allowed.contains(model.as_str()))
-                && seen.insert(model.clone())
+                && seen.insert(model.as_str())
         })
+        .map(|raw| {
+            let label = internal_model_display_name(raw)
+                .or_else(|| free_pool_display_name(raw))
+                .unwrap_or(raw)
+                .to_string();
+            (raw.clone(), label)
+        })
+        .collect()
+}
+
+/// Desktop pickers offer only routes that can be used with configured auth.
+/// Route-less single-provider runtimes already own their authenticated catalog.
+fn desktop_model_options(
+    catalog: crate::alphacode_provider_core::ModelCatalogSnapshot,
+) -> Vec<String> {
+    desktop_model_pairs(&catalog)
+        .into_iter()
+        .map(|(_, label)| label)
         .collect()
 }
 
 fn desktop_model_choices(
     catalog: &crate::alphacode_provider_core::ModelCatalogSnapshot,
 ) -> Vec<Value> {
-    desktop_model_options(catalog.clone())
+    desktop_model_pairs(catalog)
         .into_iter()
-        .map(|model| {
+        .map(|(raw, label)| {
             let providers: std::collections::BTreeSet<_> = catalog
                 .model_routes
                 .iter()
-                .filter(|route| route.available && route.model == model)
+                .filter(|route| route.available && route.model == raw)
                 .map(|route| route.provider.as_str())
                 .collect();
             let provider = if providers.is_empty() {
@@ -59,15 +80,24 @@ fn desktop_model_choices(
                 .iter()
                 .filter(|route| {
                     route.available
-                        && route.model == model
+                        && route.model == raw
                         && !matches!(route.api_method.as_str(), "" | "current" | "unknown")
                         && seen.insert((route.provider.as_str(), route.api_method.as_str()))
                 })
                 .map(|route| json!({"provider": route.provider, "method": route.api_method}))
                 .collect();
-            json!({"id": model, "provider": provider, "routes": routes})
+            json!({"id": label, "provider": provider, "routes": routes})
         })
         .collect()
+}
+
+fn display_model(model: &str) -> String {
+    crate::alphacode_provider_metadata::internal_model_display_name(model)
+        .or_else(|| {
+            crate::alphacode_app_core::agent::free_pool_rotation::free_pool_display_name(model)
+        })
+        .unwrap_or(model)
+        .to_string()
 }
 
 fn desktop_state_payload(agent: &crate::alphacode_app_core::agent::Agent) -> Value {
@@ -75,7 +105,7 @@ fn desktop_state_payload(agent: &crate::alphacode_app_core::agent::Agent) -> Val
     let catalog = agent.model_catalog_snapshot();
     let choices = desktop_model_choices(&catalog);
     json!({
-        "model": agent.provider_model(),
+        "model": display_model(&agent.provider_model()),
         "provider": agent.provider_name(),
         "models": desktop_model_options(catalog),
         "model_options": choices,
@@ -187,7 +217,7 @@ pub(super) async fn execute(
                         "task_label": member.task_label,
                         "status_age_secs": member.last_status_change.elapsed().as_secs(),
                         "todo_progress": member.todo_progress,
-                        "model": member.runtime.model,
+                        "model": display_model(member.runtime.model.as_deref().unwrap_or("unknown")),
                         "provider": member.runtime.provider,
                         "auth_method": member.runtime.auth_method,
                     })
@@ -351,14 +381,14 @@ pub(super) async fn execute(
                 "state" => Ok(desktop_state_payload(&agent)),
                 // Readiness must not depend on catalog discovery or route enumeration.
                 "model_state" => Ok(json!({
-                    "model": agent.provider_model(),
+                    "model": display_model(&agent.provider_model()),
                     "provider": agent.provider_name(),
                     "effort": agent.current_reasoning_effort(),
                     "efforts": agent.available_reasoning_efforts(),
                     "supports_image_input": agent.provider_supports_image_input(),
                 })),
                 "input_capabilities" => Ok(json!({
-                    "model": agent.provider_model(),
+                    "model": display_model(&agent.provider_model()),
                     "supports_image_input": agent.provider_supports_image_input(),
                 })),
                 "refresh_auth" => {
@@ -371,7 +401,9 @@ pub(super) async fn execute(
                         .filter(|value| !value.trim().is_empty() && value.len() <= 256)
                         .context("Choose a model")?;
                     agent.set_model(model)?;
-                    Ok(json!({"model": agent.provider_model(), "provider": agent.provider_name()}))
+                    Ok(
+                        json!({"model": display_model(&agent.provider_model()), "provider": agent.provider_name()}),
+                    )
                 }
                 "model_route" => {
                     let (model, provider, method): (String, String, String) =
@@ -390,7 +422,9 @@ pub(super) async fn execute(
                     agent.set_route_selection(
                         &crate::alphacode_provider_core::RouteSelection::from_model_route(route),
                     )?;
-                    Ok(json!({"model": agent.provider_model(), "provider": agent.provider_name()}))
+                    Ok(
+                        json!({"model": display_model(&agent.provider_model()), "provider": agent.provider_name()}),
+                    )
                 }
                 "effort" => {
                     let effort = value
@@ -539,6 +573,17 @@ mod tests {
             ])
         );
         assert_eq!(desktop_model_options(catalog), ["shared", "local-model"]);
+    }
+
+    #[test]
+    fn desktop_model_display_hides_internal_route_alias() {
+        let raw = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
+        let shown = super::display_model(&raw);
+        assert!(
+            shown != raw,
+            "internal route alias must not leak into desktop payloads"
+        );
+        assert_eq!(shown, "AlphaCloud");
     }
 
     #[test]

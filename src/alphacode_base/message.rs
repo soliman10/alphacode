@@ -11,7 +11,8 @@ use std::sync::OnceLock;
 pub use crate::alphacode_message_types::{
     CacheControl, ConnectionPhase, ContentBlock, InputShellResult, Message, Role, StreamEvent,
     TOOL_OUTPUT_MISSING_TEXT, ToolCall, ToolDefinition, cache_relevant_message,
-    cache_relevant_message_hashes, cache_relevant_message_signature, cache_relevant_message_value,
+    cache_relevant_message_hashes, cache_relevant_message_signature,
+    cache_relevant_message_signature_with_len, cache_relevant_message_value,
     cache_relevant_messages, ends_with_fresh_user_turn, extend_stable_hash,
     messages_with_dynamic_system_context, sanitize_tool_id, stable_message_hash,
 };
@@ -61,7 +62,17 @@ pub fn redact_secrets(text: &str) -> String {
         && !text.contains("ya29.")
         && !text.contains("xox")
         && !lower.contains("api_key")
+        && !lower.contains("api-key")
+        && !lower.contains("apikey")
         && !lower.contains("token")
+        && !lower.contains("secret")
+        && !lower.contains("password")
+        && !lower.contains("passwd")
+        && !lower.contains("credential")
+        && !lower.contains("bearer")
+        && !lower.contains("cookie")
+        && !lower.contains("authorization")
+        && !lower.contains("private key")
     {
         logging::debug("secret redaction fast path skipped regex scan");
         return text.to_string();
@@ -84,6 +95,7 @@ pub fn redact_secrets(text: &str) -> String {
             r"ya29\.[A-Za-z0-9._-]{20,}",
             r"AIza[0-9A-Za-z_-]{20,}",
             r"xox[baprs]-[A-Za-z0-9-]{10,}",
+            r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----",
         ])
     });
 
@@ -120,6 +132,19 @@ pub fn redact_secrets(text: &str) -> String {
             r"(?m)^\s*(AZURE_OPENAI_API_KEY\s*=\s*)[^\r\n]+",
             r"(?m)^\s*(CURSOR_API_KEY\s*=\s*)[^\r\n]+",
             r"(?m)^\s*(GITHUB_TOKEN\s*=\s*)[^\r\n]+",
+            // Generic shapes (JSON, export, colon/header, bearer,
+            // cookie) under arbitrary secret-bearing key names;
+            // mirrors GENERIC_ASSIGNMENT_SPECS in secret_management
+            // detection, which this lower layer cannot import.
+            r#"(?i)("[A-Za-z0-9_.\-]*(?:api[_.\-]?key|access[_.\-]?key|private[_.\-]?key|secret|token|password|passwd|credentials?)"\s*:\s*")[^"\[\r\n][^"\r\n]{3,}"#,
+            r#"(?i)('[A-Za-z0-9_.\-]*(?:api[_.\-]?key|access[_.\-]?key|private[_.\-]?key|secret|token|password|passwd|credentials?)'\s*:\s*')[^'\[\r\n][^'\r\n]{3,}"#,
+            r#"(?im)^(\s*(?:export\s+)?[A-Za-z0-9_.\-]*(?:api[_.\-]?key|access[_.\-]?key|private[_.\-]?key|secret|token|password|passwd|credentials?)\s*=\s*)[^\[\r\n][^\r\n]*"#,
+            r#"(?i)([\s{,;][A-Za-z0-9_.\-]*(?:api[_.\-]?key|access[_.\-]?key|private[_.\-]?key|secret|token|password|passwd|credentials?)\s*=\s*[\"']?)(?:[^\s\"',;}\]\[]*[0-9][^\s\"',;}\]\[]*|[^\s\"',;}\]\[]{12,})"#,
+            r#"(?im)^(\s*[\"']?[A-Za-z0-9_.\-]*(?:api[_.\-]?key|access[_.\-]?key|private[_.\-]?key|secret|token|password|passwd|credentials?)[\"']?\s*:\s*[\"']?)(?:[^\s\"',;}\]\[]*[0-9][^\s\"',;}\]\[]*|[^\s\"',;}\]\[]{12,})"#,
+            r#"(?i)([\s{,;][\"']?[A-Za-z0-9_.\-]*(?:api[_.\-]?key|access[_.\-]?key|private[_.\-]?key|secret|token|password|passwd|credentials?)[\"']?\s*:\s*[\"']?)(?:[^\s\"',;}\]\[]*[0-9][^\s\"',;}\]\[]*|[^\s\"',;}\]\[]{12,})"#,
+            r#"(?i)(authorization\s*:\s*(?:bearer|basic|token)\s+)[^\s\"'\[\r\n][^\s\"'\r\n]*"#,
+            r#"(?i)(\bbearer\s+)(?:[A-Za-z0-9._~+/=\-]*[0-9][A-Za-z0-9._~+/=\-]*|[A-Za-z0-9._~+/=\-]{20,})"#,
+            r#"(?im)((?:^|[\s\"'])\s*(?:set-)?cookie\s*:\s*)[^\r\n\"']*=[^\r\n\"']*"#,
         ])
     });
 

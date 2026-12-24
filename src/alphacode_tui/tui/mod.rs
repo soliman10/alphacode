@@ -254,6 +254,10 @@ pub trait TuiState {
     fn streaming_text_version(&self) -> u64 {
         0
     }
+    /// Revision bumped for replacement, truncation, or other non-append edits.
+    fn streaming_text_rewrite_version(&self) -> u64 {
+        0
+    }
     // ---- Input ----
     fn input(&self) -> &str;
     fn cursor_pos(&self) -> usize;
@@ -288,6 +292,10 @@ pub trait TuiState {
     fn scroll_offset(&self) -> usize;
     /// Whether auto-scroll to bottom is paused (user scrolled up during streaming)
     fn auto_scroll_paused(&self) -> bool;
+    /// Human-readable page-down chord for the paused-scroll hint.
+    fn scroll_page_down_key_label(&self) -> String {
+        keybind::scroll_page_down_key_label()
+    }
     /// Whether a native-scrollbar thumb drag is in progress. The viewport
     /// brightens the scrollbar thumb while the pointer holds it.
     fn scrollbar_drag_active(&self) -> bool {
@@ -567,6 +575,12 @@ pub trait TuiState {
         &self,
     ) -> std::sync::Arc<Vec<crate::protocol::SwarmMemberStatus>> {
         std::sync::Arc::new(self.inline_swarm_members())
+    }
+    /// Stable revision for the transcript member snapshot when the state
+    /// implementation already tracks its inputs. Generic adapters can leave
+    /// this unset and let preparation hash the returned members.
+    fn swarm_members_revision(&self) -> Option<u64> {
+        None
     }
     /// Selected agent index in the inline swarm panel (display order).
     fn swarm_panel_selected(&self) -> usize {

@@ -50,7 +50,7 @@ impl App {
             KeyCode::Down => {
                 if let Some(picker) = self.inline_interactive_state.as_mut() {
                     let max = picker.filtered.len().saturating_sub(1);
-                    picker.selected = (picker.selected + 1).min(max);
+                    picker.selected = picker.selected.saturating_add(1).min(max);
                 }
                 Ok(true)
             }
@@ -63,7 +63,7 @@ impl App {
             KeyCode::Char('j') if modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(picker) = self.inline_interactive_state.as_mut() {
                     let max = picker.filtered.len().saturating_sub(1);
-                    picker.selected = (picker.selected + 1).min(max);
+                    picker.selected = picker.selected.saturating_add(1).min(max);
                 }
                 Ok(true)
             }
@@ -76,7 +76,7 @@ impl App {
             KeyCode::PageDown => {
                 if let Some(picker) = self.inline_interactive_state.as_mut() {
                     let max = picker.filtered.len().saturating_sub(1);
-                    picker.selected = (picker.selected + 5).min(max);
+                    picker.selected = picker.selected.saturating_add(5).min(max);
                 }
                 Ok(true)
             }
@@ -124,9 +124,9 @@ impl App {
                 Ok(true)
             }
             KeyCode::Esc => {
-                self.pending_model_picker_load = None;
-                self.model_picker_load_request_id =
-                    self.model_picker_load_request_id.wrapping_add(1);
+                // Keep any background picker load running: its result is
+                // cached on completion (without reopening the picker), so
+                // the next `/model` paints instantly instead of rebuilding.
                 self.inline_interactive_state = None;
                 self.input.clear();
                 self.cursor_pos = 0;
@@ -196,7 +196,7 @@ impl App {
 
 impl App {
     pub(super) fn toggle_selected_model_favorite(&mut self) {
-        let Some((entry_name, is_favorite, store)) = (|| {
+        let Some(toggled) = (|| {
             let picker = self.inline_interactive_state.as_mut()?;
             if !picker_is_runtime_model_picker(picker) || picker.filtered.is_empty() {
                 return None;
@@ -219,12 +219,28 @@ impl App {
                 true
             };
             entry.is_favorite = is_favorite;
-            Some((entry.name.clone(), is_favorite, store))
+            Some((
+                entry.name.clone(),
+                effort,
+                route.provider.clone(),
+                route.api_method.clone(),
+                is_favorite,
+                store,
+            ))
         })() else {
             return;
         };
+        let (entry_name, effort, route_provider, route_api_method, is_favorite, store) = toggled;
         save_model_picker_favorites_store(&store);
-        self.invalidate_model_picker_cache();
+        // Patch the cached flag instead of invalidating the whole picker
+        // cache, which forced the next open through a full rebuild.
+        self.patch_model_picker_cache_favorite(
+            &entry_name,
+            effort.as_deref(),
+            &route_provider,
+            &route_api_method,
+            is_favorite,
+        );
         let action = if is_favorite {
             "Favorited"
         } else {
@@ -311,9 +327,7 @@ impl App {
                     Self::apply_inline_interactive_filter(picker);
                     return Ok(());
                 }
-                self.pending_model_picker_load = None;
-                self.model_picker_load_request_id =
-                    self.model_picker_load_request_id.wrapping_add(1);
+                // As above, let a background load finish into the cache.
                 self.inline_interactive_state = None;
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -360,7 +374,7 @@ impl App {
                 if let Some(ref mut picker) = self.inline_interactive_state {
                     if picker.column == 0 {
                         let max = picker.filtered.len().saturating_sub(1);
-                        picker.selected = (picker.selected + 1).min(max);
+                        picker.selected = picker.selected.saturating_add(1).min(max);
                     } else if let Some(&idx) = picker.filtered.get(picker.selected) {
                         let entry = &mut picker.entries[idx];
                         let max = entry.options.len().saturating_sub(1);
@@ -528,6 +542,23 @@ impl App {
                 let idx = picker.filtered[picker.selected];
                 let entry = picker.entries[idx].clone();
 
+                // The loading placeholder is not a selectable route:
+                // Enter while the catalog is still filling must not
+                // "switch" to the current model through its stand-in
+                // route and close the picker. Keep it open; the filled
+                // list installs in place when the load lands.
+                if matches!(entry.action, PickerAction::Model)
+                    && picker.entries.len() == 1
+                    && entry
+                        .options
+                        .first()
+                        .is_some_and(|route| route.api_method == "current")
+                    && self.pending_model_picker_load.is_some()
+                {
+                    self.set_status_notice("Updating model list\u{2026}");
+                    return Ok(());
+                }
+
                 if matches!(entry.action, PickerAction::Model) {
                     if picker.column == 0 && entry.options.len() > 1 {
                         picker.column = 1;
@@ -656,12 +687,12 @@ impl App {
                         };
                         let route_selection = picker_route_selection(&entry, route);
 
-                        let is_graphrouter = route.api_method
+                        let is_alphacloud = route.api_method
                             == format!(
                                 "openai-compatible:{}",
-                                crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID
+                                crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE_ID
                             );
-                        let effort = if is_graphrouter {
+                        let effort = if is_alphacloud {
                             None
                         } else {
                             entry.effort.clone()
@@ -678,18 +709,16 @@ impl App {
                         // confirmation. Show just the model in that case.
                         let placeholder_route =
                             placeholder_routes::is_placeholder_route_method(&route.api_method);
-                        let pretty_entry_name = if is_graphrouter {
-                            crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE
+                        let pretty_entry_name = if is_alphacloud {
+                            crate::alphacode_provider_metadata::ALPHACLOUD_PROFILE
                                 .display_name
                                 .to_string()
                         } else {
-                            crate::alphacode_provider_metadata::internal_model_display_name(
-                                &bare_name,
+                            crate::alphacode_tui::tui::app::helpers::model_names::canonical_model_display_name(
+                                &entry.name,
                             )
-                            .unwrap_or(&entry.name)
-                            .to_string()
                         };
-                        let notice = if placeholder_route || is_graphrouter {
+                        let notice = if placeholder_route || is_alphacloud {
                             format!("Model → {}", pretty_entry_name)
                         } else {
                             format!(
@@ -697,7 +726,7 @@ impl App {
                                 pretty_entry_name, route.provider, method_label
                             )
                         };
-                        let route_detail = if placeholder_route || is_graphrouter {
+                        let route_detail = if placeholder_route || is_alphacloud {
                             String::new()
                         } else {
                             route.detail.trim().to_string()
@@ -888,31 +917,63 @@ impl App {
             // Prepare the query once per keystroke instead of re-parsing and
             // re-lowercasing it for every entry.
             let prepared = crate::alphacode_fuzzy::PreparedTokenQuery::new(&picker.filter);
+            // Reuse the route search buffer across entries and alternate
+            // routes; formatting a fresh String for every candidate adds
+            // allocator churn while a user types in a large model catalog.
+            let mut model_route_search = String::new();
             let mut scored: Vec<(usize, bool, i32, Option<usize>)> = picker
                 .entries
                 .iter()
                 .enumerate()
                 .filter_map(|(i, m)| {
-                    let filter_text = picker.filter_text(m);
-                    let mut matched = prepared.score(&filter_text).map(|score| (score, None));
+                    model_route_search.clear();
+                    let is_model_entry =
+                        picker.kind == PickerKind::Model && matches!(m.action, PickerAction::Model);
+                    let pretty_model_family = is_model_entry.then(|| {
+                        crate::alphacode_tui::tui::app::helpers::model_names::
+                            pretty_known_model_family(&m.name)
+                            .unwrap_or_default()
+                    });
+                    if is_model_entry {
+                        let route = m.active_option();
+                        model_route_search.push_str(&m.name);
+                        model_route_search.push(' ');
+                        model_route_search
+                            .push_str(pretty_model_family.as_deref().unwrap_or_default());
+                        if let Some(route) = route {
+                            model_route_search.push(' ');
+                            model_route_search.push_str(&route.provider);
+                            model_route_search.push(' ');
+                            model_route_search.push_str(&route.api_method);
+                            model_route_search.push(' ');
+                            model_route_search.push_str(&route.detail);
+                        }
+                    } else {
+                        model_route_search.push_str(&picker.filter_text(m));
+                    }
+                    let mut matched = prepared
+                        .score(&model_route_search)
+                        .map(|score| (score, None));
                     // A model can have multiple providers. Search its other
                     // routes when the active one does not match, and select
                     // the matching route so Enter uses what the user found.
-                    if matched.is_none()
-                        && picker.kind == PickerKind::Model
-                        && matches!(m.action, PickerAction::Model)
-                        && m.options.len() > 1
-                    {
-                        let pretty = crate::alphacode_tui::tui::app::helpers::model_names::pretty_known_model_family(&m.name)
-                            .unwrap_or_default();
+                    if matched.is_none() && is_model_entry && m.options.len() > 1 {
                         for (option_index, route) in m.options.iter().enumerate() {
                             if option_index == m.selected_option {
                                 continue;
                             }
-                            let candidate = format!(
-                                "{} {} {} {} {}", m.name, pretty, route.provider, route.api_method, route.detail
-                            );
-                            if let Some(score) = prepared.score(&candidate)
+                            model_route_search.clear();
+                            model_route_search.push_str(&m.name);
+                            model_route_search.push(' ');
+                            model_route_search
+                                .push_str(pretty_model_family.as_deref().unwrap_or_default());
+                            model_route_search.push(' ');
+                            model_route_search.push_str(&route.provider);
+                            model_route_search.push(' ');
+                            model_route_search.push_str(&route.api_method);
+                            model_route_search.push(' ');
+                            model_route_search.push_str(&route.detail);
+                            if let Some(score) = prepared.score(&model_route_search)
                                 && matched.as_ref().is_none_or(|(best, _)| score > *best)
                             {
                                 matched = Some((score, Some(option_index)));

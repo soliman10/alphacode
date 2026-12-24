@@ -26,7 +26,7 @@ impl Agent {
             // The summary that just landed is prose; pin the hunt's
             // accounting deterministically so resume cannot lose scope,
             // coverage, blocked items, or open hypotheses.
-            self.pin_hunt_state_after_compaction();
+            self.pin_state_after_compaction();
             self.persist_session_best_effort("compaction completion");
         }
 
@@ -136,8 +136,8 @@ impl Agent {
                     // here. `hard_compact_with` sizes its drop from a
                     // char-based estimate against `token_budget`, not from the
                     // observed count, so the fake buys nothing — but it *does*
-                    // poison `effective_token_count_with` (it returns
-                    // `max(estimate, observed)`), which made the compaction
+                    // poison `effective_token_count_with` while the
+                    // observation is fresh, which made the compaction
                     // event report `pre_tokens` as the entire context window
                     // (a 30k conversation was announced as
                     // "2,000,000,000->30,525 tokens" for providers whose
@@ -169,7 +169,7 @@ impl Agent {
         self.provider_session_id = None;
         self.session.provider_session_id = None;
 
-        self.pin_hunt_state_after_compaction();
+        self.pin_state_after_compaction();
         logging::warn(&format!(
             "Context limit exceeded; auto-compacted and retrying (dropped {} messages, usage was {:.1}%)",
             dropped, usage_pct
@@ -350,8 +350,18 @@ impl Agent {
         }
         let should_compact = match compaction.try_read() {
             Ok(manager) => {
-                let messages = self.session.provider_messages();
-                let effective_tokens = manager.effective_token_count_with(messages);
+                // Count-only first: the rolling active-char cache answers
+                // this per-iteration threshold check without re-deriving
+                // every provider message body. Only a dirty/mismatched
+                // cache falls back to materializing the history.
+                let effective_tokens =
+                    match manager.effective_token_count_cached(self.session.messages.len()) {
+                        Some(tokens) => tokens,
+                        None => {
+                            let messages = self.session.provider_messages();
+                            manager.effective_token_count_with(messages)
+                        }
+                    };
                 // The absolute threshold is the actual proactive trigger. The
                 // manager's model-specific soft threshold remains an additional
                 // safety net for models whose configured working set is lower.
@@ -365,25 +375,55 @@ impl Agent {
         }
         // Apply a local checkpoint so the proactive guard does not add a
         // summary request to the provider's request count.
-        if let Ok(mut manager) = compaction.try_write() {
-            match manager.force_proactive_compact_locally_with(
-                self.session.provider_messages(),
-                Self::PROACTIVE_COMPACTION_TOKEN_LIMIT,
-            ) {
-                Ok(dropped) => {
-                    logging::info(&format!(
-                        "Proactive local compaction applied: dropped {} messages into a checkpoint",
-                        dropped
-                    ));
-                    true
+        let dropped = match compaction.try_write() {
+            Ok(mut manager) => {
+                // Minimum-delta hysteresis: when the kept tail alone
+                // exceeds the target, folding a few messages every
+                // cooldown churns the summary and the prompt-cache
+                // prefix for no lasting saving. Wait for a meaningful
+                // batch; the request projection holds the working set
+                // meanwhile, and critical usage is never deferred.
+                // One materialization shared by the defer check and the
+                // compaction itself.
+                let messages = self.session.provider_messages();
+                if manager.proactive_local_defer_for_min_delta(
+                    messages,
+                    Self::PROACTIVE_COMPACTION_TOKEN_LIMIT,
+                ) {
+                    return false;
                 }
-                Err(reason) => {
-                    logging::warn(&format!("Proactive compaction skipped: {}", reason));
-                    false
+                match manager.force_proactive_compact_locally_with(
+                    messages,
+                    Self::PROACTIVE_COMPACTION_TOKEN_LIMIT,
+                ) {
+                    Ok(dropped) => {
+                        self.sync_session_compaction_state_from_manager(&manager);
+                        Some(dropped)
+                    }
+                    Err(reason) => {
+                        logging::warn(&format!("Proactive compaction skipped: {}", reason));
+                        None
+                    }
                 }
             }
-        } else {
-            false
+            Err(_) => None,
+        };
+        match dropped {
+            Some(dropped) => {
+                logging::info(&format!(
+                    "Proactive local compaction applied: dropped {} messages into a checkpoint",
+                    dropped
+                ));
+                // Same post-compaction bookkeeping as the background
+                // completion and context-limit paths: this is the common
+                // compaction path during long turns, and without the pin
+                // the hunt state the summary prose dropped is lost.
+                self.note_compaction_applied();
+                self.pin_state_after_compaction();
+                self.persist_session_best_effort("proactive local compaction");
+                true
+            }
+            None => false,
         }
     }
 
@@ -444,7 +484,7 @@ fn pin_section(out: &mut String, title: &str, items: &[String]) {
     }
     if items.len() > HUNT_PIN_MAX_ITEMS_PER_SECTION {
         out.push_str(&format!(
-            "- …and {} more in the durable engagement record\n",
+            "- …and {} more in the durable state record\n",
             items.len() - HUNT_PIN_MAX_ITEMS_PER_SECTION
         ));
     }
@@ -469,7 +509,68 @@ pub(super) fn render_hunt_state_pin(
         state.policy.as_ref(),
         &state.coverage.gaps(),
         !state.exchanges.is_empty(),
+        &credential_wall_surfaces(&state.exchanges),
     )
+}
+
+/// Surfaces where recent exchanges hit a credential wall: the target
+/// is asking for a one-time code / second factor the agent may not be
+/// able to produce. Mirrors the engagement runtime's summary
+/// derivation (same markers, same last-200 window, origin+path only —
+/// never query, body, or header values) because the wall is not
+/// stored as its own state; without it in the pin, a resumed hunt
+/// re-discovers the wall by submitting codes it cannot complete.
+/// A wall is a prerequisite statement, not a finding and not a
+/// negative.
+fn credential_wall_surfaces(
+    exchanges: &[crate::alphacode_security_core::HttpExchange],
+) -> Vec<String> {
+    const MAX_WALLS: usize = 8;
+    let mut walls: Vec<String> = Vec::new();
+    for exchange in exchanges.iter().rev().take(200) {
+        let Some(body) = exchange.response_body.as_deref() else {
+            continue;
+        };
+        let body = body.to_ascii_lowercase();
+        let asks_for_code = [
+            "otp",
+            "one-time code",
+            "one time code",
+            "verification code",
+            "two-factor",
+            "two factor",
+            "2fa",
+            "mfa",
+            "authenticator code",
+        ]
+        .iter()
+        .any(|marker| body.contains(marker));
+        let is_a_wall = ["required", "enter", "sent", "verify", "pending"]
+            .iter()
+            .any(|marker| body.contains(marker));
+        if !(asks_for_code && is_a_wall) {
+            continue;
+        }
+        let Ok(parsed) = url::Url::parse(&exchange.url) else {
+            continue;
+        };
+        let Some(host) = parsed.host_str() else {
+            continue;
+        };
+        let surface = format!(
+            "{}://{}{}",
+            parsed.scheme(),
+            host.to_ascii_lowercase(),
+            parsed.path()
+        );
+        if !walls.contains(&surface) {
+            walls.push(surface);
+            if walls.len() >= MAX_WALLS {
+                break;
+            }
+        }
+    }
+    walls
 }
 
 /// Parts-based core of [`render_hunt_state_pin`], so the rendering is
@@ -479,6 +580,7 @@ pub(super) fn render_hunt_state_pin_from(
     policy: Option<&crate::alphacode_security_core::ScopePolicy>,
     coverage_gaps: &[crate::alphacode_security_core::gap_audit::Gap],
     has_exchanges: bool,
+    credential_walls: &[String],
 ) -> Option<String> {
     use crate::alphacode_security_core::investigation::InvestigationStatus;
 
@@ -564,11 +666,44 @@ pub(super) fn render_hunt_state_pin_from(
         .findings
         .iter()
         .map(|finding| {
+            // Evidence pointer: where the proof lives, so a resumed
+            // hunt re-reads the recorded exchange instead of
+            // re-probing to reconstruct it. The proof exchange is the
+            // strongest pointer; the endpoint is the fallback; with
+            // neither, nothing is invented.
+            let evidence = finding
+                .proof
+                .as_ref()
+                .and_then(|proof| proof.test_exchange.as_ref())
+                .map(|exchange| {
+                    // Origin+path only: a query string can carry
+                    // tokens, and method+path+status already identify
+                    // the recorded exchange in the durable record.
+                    let surface = url::Url::parse(&exchange.url)
+                        .map(|mut parsed| {
+                            parsed.set_query(None);
+                            parsed.set_fragment(None);
+                            parsed.to_string()
+                        })
+                        .unwrap_or_else(|_| exchange.url.clone());
+                    format!(
+                        " — evidence: proof exchange {} {} -> {}",
+                        exchange.method, surface, exchange.status
+                    )
+                })
+                .or_else(|| {
+                    finding
+                        .endpoint
+                        .as_deref()
+                        .map(|endpoint| format!(" — evidence: endpoint {endpoint}"))
+                })
+                .unwrap_or_default();
             format!(
-                "{} [{}] {}{}",
+                "{} [{}] {}{}{}",
                 finding.id,
                 finding.stage.as_str(),
                 finding.title,
+                evidence,
                 finding
                     .terminal_reason
                     .as_deref()
@@ -578,6 +713,21 @@ pub(super) fn render_hunt_state_pin_from(
         })
         .collect();
     pin_section(&mut out, "Findings by stage", &findings);
+
+    // Credential walls before open leads and next actions: under the
+    // pin's size cap, truncation eats from the end, and a wall lost
+    // to truncation costs re-submitted codes on resume while a lost
+    // next-action line costs only a re-plan.
+    let walls: Vec<String> = credential_walls
+        .iter()
+        .map(|surface| {
+            format!(
+                "{surface} — needs operator fixture (deliverable code channel, TOTP seed, \
+                 or second owned account); do not submit codes without one"
+            )
+        })
+        .collect();
+    pin_section(&mut out, "Credential walls (blocked prerequisites)", &walls);
 
     let status_name = |status: InvestigationStatus| match status {
         InvestigationStatus::Discovered => "discovered",
@@ -678,43 +828,299 @@ pub(super) fn render_hunt_state_pin_from(
     Some(out)
 }
 
+/// Marker opening the pinned general working-state message. Exactly one
+/// such message exists per session, replaced in place like the hunt pin.
+pub(super) const WORKING_STATE_PIN_MARKER: &str = "[working-state-pin]";
+
+/// Render the general (non-hunt) working state a compaction summary must
+/// not lose: goal, open/blocked todos with ids, key/changed files,
+/// blockers with reopen conditions, and the next step.
+///
+/// Same rationale as the hunt pin: summary prose over a truncated
+/// transcript routinely drops todo ids, which files were already
+/// changed, and what a blocked item is waiting on, so a resumed session
+/// re-plans from scratch or re-edits finished work. Rendered
+/// deterministically from the goal contract / persisted todo state /
+/// transcript tool calls, bounded like the hunt pin. Returns `None`
+/// when there is no goal and no open or blocked todo — a bare file
+/// list is not working state worth pinning.
+pub(super) fn render_working_state_pin_from(
+    goal: Option<&str>,
+    goal_criteria: &[String],
+    todos: &[crate::alphacode_task_types::TodoItem],
+    key_files: &[String],
+) -> Option<String> {
+    let completed = crate::alphacode_task_types::completed_todo_ids(todos.iter());
+    let is_blocked = |todo: &crate::alphacode_task_types::TodoItem| {
+        crate::alphacode_task_types::todo_still_blocked(todo, &completed)
+    };
+    let open: Vec<&crate::alphacode_task_types::TodoItem> = todos
+        .iter()
+        .filter(|todo| matches!(todo.status.as_str(), "pending" | "in_progress"))
+        .filter(|todo| !is_blocked(todo))
+        .collect();
+    let blocked: Vec<&crate::alphacode_task_types::TodoItem> =
+        todos.iter().filter(|todo| is_blocked(todo)).collect();
+
+    let goal = goal.map(str::trim).filter(|goal| !goal.is_empty());
+    if goal.is_none() && open.is_empty() && blocked.is_empty() {
+        return None;
+    }
+
+    let mut out = format!(
+        "{WORKING_STATE_PIN_MARKER} Durable working state (rendered from the goal/todo records \
+         at compaction; trust this over summary prose). Resume from the next step; do not \
+         redo completed todos or re-edit changed files without checking them first."
+    );
+    if let Some(goal) = goal {
+        out.push_str(&format!("\nGoal: {}", pin_line(goal)));
+    }
+    pin_section(&mut out, "Goal criteria", goal_criteria);
+
+    let open_lines: Vec<String> = open
+        .iter()
+        .map(|todo| format!("{} [{}] {}", todo.id, todo.status, todo.content))
+        .collect();
+    pin_section(&mut out, "Open todos", &open_lines);
+
+    // Blockers before files/next step: under the size cap truncation
+    // eats from the end, and a lost reopen condition strands the item.
+    let blocked_lines: Vec<String> = blocked
+        .iter()
+        .map(|todo| {
+            let waiting_on: Vec<&str> = todo
+                .blocked_by
+                .iter()
+                .map(String::as_str)
+                .filter(|blocker| !completed.contains(blocker))
+                .collect();
+            if waiting_on.is_empty() {
+                format!(
+                    "{} [blocked] {} — reopen when the recorded blocker clears",
+                    todo.id, todo.content
+                )
+            } else {
+                format!(
+                    "{} [blocked] {} — blocked by: {}; reopen when those todos complete",
+                    todo.id,
+                    todo.content,
+                    waiting_on.join(", ")
+                )
+            }
+        })
+        .collect();
+    pin_section(
+        &mut out,
+        "Blocked todos (blockers/reopen conditions)",
+        &blocked_lines,
+    );
+
+    pin_section(&mut out, "Key/changed files (most recent first)", key_files);
+
+    let next_step = open
+        .iter()
+        .find(|todo| todo.status == "in_progress")
+        .or_else(|| open.first())
+        .map(|todo| format!("{} {}", todo.id, todo.content))
+        .or_else(|| {
+            blocked
+                .first()
+                .map(|todo| format!("unblock {} {} (see blockers above)", todo.id, todo.content))
+        });
+    if let Some(next_step) = next_step {
+        out.push_str(&format!("\nNext step: {}", pin_line(&next_step)));
+    }
+
+    if out.chars().count() > HUNT_PIN_MAX_CHARS {
+        out = out.chars().take(HUNT_PIN_MAX_CHARS).collect();
+        out.push_str("\n…pin truncated; full state in the goal/todo records");
+    }
+    Some(out)
+}
+
+/// Key/changed file paths from transcript tool calls, most recently
+/// touched first, deduplicated. Edits/writes outrank reads for the same
+/// path (a file read then edited is a changed file). Bounded by the
+/// pin's per-section item cap at render time; collection itself stops
+/// at a small multiple so a huge transcript stays cheap to scan.
+pub(super) fn key_files_from_tool_calls<'a>(
+    calls: impl Iterator<Item = (&'a str, &'a serde_json::Value)>,
+) -> Vec<String> {
+    const MAX_KEY_FILES: usize = HUNT_PIN_MAX_ITEMS_PER_SECTION;
+    // path -> (last touch order, ever edited)
+    let mut files: std::collections::HashMap<String, (usize, bool)> =
+        std::collections::HashMap::new();
+    for (order, (name, input)) in calls.enumerate() {
+        let edited = matches!(name, "write" | "edit" | "apply_patch");
+        if !edited && name != "read" {
+            continue;
+        }
+        let Some(path) = input
+            .get("file_path")
+            .or_else(|| input.get("path"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        else {
+            continue;
+        };
+        let entry = files.entry(path.to_string()).or_insert((order, false));
+        entry.0 = order;
+        entry.1 |= edited;
+    }
+    let mut files: Vec<(String, (usize, bool))> = files.into_iter().collect();
+    files.sort_by_key(|(_, (order, _))| std::cmp::Reverse(*order));
+    files.truncate(MAX_KEY_FILES);
+    files
+        .into_iter()
+        .map(|(path, (_, edited))| {
+            if edited {
+                format!("{path} (changed)")
+            } else {
+                format!("{path} (read)")
+            }
+        })
+        .collect()
+}
+
+/// Where a state pin goes on a compaction, given any existing
+/// pin's index and the manager's compacted count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HuntPinAction {
+    /// No pin yet: append one at the end of the active tail.
+    Append,
+    /// Pin is still in the active tail: replace it in place.
+    ReplaceInPlace(usize),
+    /// Pin has been compacted over: it sits in the summarized prefix
+    /// the model no longer sees, so move it to the end of the tail.
+    MoveToEnd(usize),
+}
+
+pub(super) fn hunt_pin_action(existing: Option<usize>, compacted_count: usize) -> HuntPinAction {
+    match existing {
+        None => HuntPinAction::Append,
+        Some(index) if index < compacted_count => HuntPinAction::MoveToEnd(index),
+        Some(index) => HuntPinAction::ReplaceInPlace(index),
+    }
+}
+
 impl Agent {
-    /// Pin current hunt state into the transcript after a compaction is
-    /// applied, replacing any previous pin in place (bounded: exactly
-    /// one pin, capped size). Best-effort: a pin failure must never
-    /// fail the compaction that triggered it.
-    pub(super) fn pin_hunt_state_after_compaction(&mut self) {
+    /// Pin durable state into the transcript after a compaction is
+    /// applied: hunt state (when an engagement exists) and general
+    /// working state (goal/todos/files). Each pin is single-instance
+    /// and replaced in place. Best-effort: a pin failure must never
+    /// fail the compaction that triggered it. Every compaction path
+    /// that applied a summary calls this — background completion,
+    /// context-limit recovery, proactive local compaction, and the
+    /// provider-message path in `agent.rs`.
+    pub(super) fn pin_state_after_compaction(&mut self) {
+        self.pin_hunt_state_after_compaction();
+        self.pin_working_state_after_compaction();
+    }
+
+    fn pin_hunt_state_after_compaction(&mut self) {
         let Ok(Some(state)) = crate::engagement_runtime::read(&self.session.id) else {
             return;
         };
         let Some(pin) = render_hunt_state_pin(&state) else {
             return;
         };
+        self.upsert_state_pin(
+            HUNT_STATE_PIN_MARKER,
+            pin,
+            "hunt state pin after compaction",
+        );
+    }
+
+    fn pin_working_state_after_compaction(&mut self) {
+        let todo_state = crate::todo::load_session_state(&self.session.id).unwrap_or_default();
+        let (goal, criteria): (Option<String>, Vec<String>) = match &self.goal_contract {
+            Some(contract) => (
+                Some(contract.objective.clone()),
+                contract
+                    .success_criteria
+                    .iter()
+                    .map(|criterion| criterion.statement.clone())
+                    .collect(),
+            ),
+            None => (todo_state.plan.user_intention.clone(), Vec::new()),
+        };
+        let key_files =
+            key_files_from_tool_calls(self.session.messages.iter().flat_map(|message| {
+                message.content.iter().filter_map(|block| match block {
+                    ContentBlock::ToolUse { name, input, .. } => Some((name.as_str(), input)),
+                    _ => None,
+                })
+            }));
+        let Some(pin) = render_working_state_pin_from(
+            goal.as_deref(),
+            &criteria,
+            &todo_state.todos,
+            &key_files,
+        ) else {
+            return;
+        };
+        self.upsert_state_pin(
+            WORKING_STATE_PIN_MARKER,
+            pin,
+            "working state pin after compaction",
+        );
+    }
+
+    /// Insert or replace the single pin message identified by `marker`,
+    /// keeping it in the active tail the model actually sees.
+    fn upsert_state_pin(&mut self, marker: &str, pin: String, persist_label: &str) {
         // Index first: holding a &mut into the transcript across the
         // add_message call in the None arm would not borrow-check.
         let existing = self.session.messages.iter().position(|message| {
             message.content.iter().any(|block| {
-                matches!(block, ContentBlock::Text { text, .. } if text.starts_with(HUNT_STATE_PIN_MARKER))
+                matches!(block, ContentBlock::Text { text, .. } if text.starts_with(marker))
             })
         });
-        match existing {
-            Some(index) => {
-                self.session.messages[index].content = vec![ContentBlock::Text {
-                    text: pin,
-                    cache_control: None,
-                }];
+        let compacted_count = {
+            let compaction = self.registry.compaction();
+            compaction
+                .try_read()
+                .map(|manager| manager.compacted_count())
+                .unwrap_or(0)
+        };
+        let pin_content = vec![ContentBlock::Text {
+            text: pin.clone(),
+            cache_control: None,
+        }];
+        match hunt_pin_action(existing, compacted_count) {
+            HuntPinAction::ReplaceInPlace(index) => {
+                // Skip the rewrite (and its full-dirty snapshot) when
+                // the pin is unchanged. When it does change, go through
+                // `replace_message_content`: mutating the stored message
+                // directly is not journaled, so persistence wrote an
+                // empty delta and the old pin resurrected on resume.
+                let unchanged = self.session.messages[index]
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::Text { text, .. } if text == &pin));
+                if !unchanged {
+                    self.session.replace_message_content(index, pin_content);
+                    let compaction = self.registry.compaction();
+                    if let Ok(mut manager) = compaction.try_write() {
+                        manager.note_transcript_rewritten();
+                    }
+                }
             }
-            None => {
-                self.add_message(
-                    Role::User,
-                    vec![ContentBlock::Text {
-                        text: pin,
-                        cache_control: None,
-                    }],
-                );
+            HuntPinAction::MoveToEnd(index) => {
+                if self.session.remove_message_at(index) {
+                    let compaction = self.registry.compaction();
+                    if let Ok(mut manager) = compaction.try_write() {
+                        manager.notify_message_removed_at(index);
+                    }
+                }
+                self.add_message(Role::User, pin_content);
+            }
+            HuntPinAction::Append => {
+                self.add_message(Role::User, pin_content);
             }
         }
-        self.persist_session_best_effort("hunt state pin after compaction");
+        self.persist_session_best_effort(persist_label);
     }
 }
 
@@ -806,7 +1212,7 @@ mod tests {
             )
             .unwrap();
 
-        let pin = super::render_hunt_state_pin_from(&research, None, &[], false)
+        let pin = super::render_hunt_state_pin_from(&research, None, &[], false, &[])
             .expect("hunt substance renders a pin");
         for expected in [
             super::HUNT_STATE_PIN_MARKER,
@@ -827,9 +1233,206 @@ mod tests {
         assert!(pin.chars().count() <= super::HUNT_PIN_MAX_CHARS + 128);
     }
 
+    /// Findings carry an evidence pointer and credential walls render
+    /// ahead of next actions, so the pin's size cap truncates
+    /// re-plannable lines before it truncates a blocked prerequisite.
+    #[test]
+    fn hunt_state_pin_carries_evidence_pointer_and_credential_walls() {
+        use crate::alphacode_security_core::finding::{Finding, VulnerabilityClass};
+        use crate::alphacode_security_core::{HttpExchange, ProofObject, ResearchSession};
+
+        let mut research = ResearchSession::new("session-2", "find access flaws");
+        // Bloated next actions: truncation must eat these, not the wall.
+        research.next_actions = (0..20)
+            .map(|i| format!("next action {i} {}", "x".repeat(180)))
+            .collect();
+
+        let mut finding = Finding::new(
+            "f-1".to_string(),
+            "Cross-actor object access".to_string(),
+            VulnerabilityClass::IdorBola,
+            "https://example.com".to_string(),
+        );
+        finding.attach_proof(ProofObject {
+            finding_id: "f-1".to_string(),
+            test_exchange: Some(HttpExchange {
+                method: "GET".to_string(),
+                url: "https://example.com/api/files/42".to_string(),
+                request_body: None,
+                status: 200,
+                response_headers: Vec::new(),
+                response_body: Some("{}".to_string()),
+                source_tool: "httpflow".to_string(),
+                request_header_names: Vec::new(),
+            }),
+            reproduction: Vec::new(),
+            expected_behavior: "403".to_string(),
+            observed_behavior: "200".to_string(),
+            baseline: None,
+            effect: None,
+        });
+        research.findings.push(finding);
+
+        let exchanges = vec![
+            HttpExchange {
+                method: "POST".to_string(),
+                url: "https://example.com/login/verify?next=/home".to_string(),
+                request_body: None,
+                status: 200,
+                response_headers: Vec::new(),
+                response_body: Some("Enter the verification code we sent".to_string()),
+                source_tool: "httpflow".to_string(),
+                request_header_names: Vec::new(),
+            },
+            HttpExchange {
+                method: "GET".to_string(),
+                url: "https://example.com/about".to_string(),
+                request_body: None,
+                status: 200,
+                response_headers: Vec::new(),
+                response_body: Some("About us".to_string()),
+                source_tool: "httpflow".to_string(),
+                request_header_names: Vec::new(),
+            },
+        ];
+        let walls = super::credential_wall_surfaces(&exchanges);
+        assert_eq!(walls, vec!["https://example.com/login/verify".to_string()]);
+
+        let pin = super::render_hunt_state_pin_from(&research, None, &[], true, &walls)
+            .expect("hunt substance renders a pin");
+        assert!(
+            pin.contains("evidence: proof exchange GET https://example.com/api/files/42 -> 200"),
+            "pin missing evidence pointer:\n{pin}"
+        );
+        assert!(pin.contains("Credential walls (blocked prerequisites)"));
+        assert!(pin.contains("https://example.com/login/verify"));
+        assert!(pin.contains("do not submit codes without one"));
+        let wall_at = pin.find("Credential walls").unwrap();
+        let next_at = pin.find("Next actions").unwrap();
+        assert!(wall_at < next_at, "walls must render before next actions");
+        assert!(pin.chars().count() <= super::HUNT_PIN_MAX_CHARS + 128);
+    }
+
     #[test]
     fn hunt_state_pin_is_none_without_hunt_substance() {
         let research = crate::alphacode_security_core::ResearchSession::new("s", "objective");
-        assert!(super::render_hunt_state_pin_from(&research, None, &[], false).is_none());
+        assert!(super::render_hunt_state_pin_from(&research, None, &[], false, &[]).is_none());
+    }
+
+    /// The pin must stay in the active tail the model actually sees:
+    /// appended when absent, replaced in place while active, and moved
+    /// to the end once compaction has covered its old position.
+    #[test]
+    fn hunt_pin_action_keeps_pin_in_active_tail() {
+        use super::{HuntPinAction, hunt_pin_action};
+        assert_eq!(hunt_pin_action(None, 0), HuntPinAction::Append);
+        assert_eq!(hunt_pin_action(None, 25), HuntPinAction::Append);
+        assert_eq!(
+            hunt_pin_action(Some(25), 25),
+            HuntPinAction::ReplaceInPlace(25),
+            "first active message is still visible"
+        );
+        assert_eq!(
+            hunt_pin_action(Some(28), 25),
+            HuntPinAction::ReplaceInPlace(28)
+        );
+        assert_eq!(
+            hunt_pin_action(Some(24), 25),
+            HuntPinAction::MoveToEnd(24),
+            "pin inside the summarized prefix must move to the tail"
+        );
+        assert_eq!(hunt_pin_action(Some(0), 1), HuntPinAction::MoveToEnd(0));
+    }
+
+    fn todo(
+        id: &str,
+        content: &str,
+        status: &str,
+        blocked_by: &[&str],
+    ) -> crate::alphacode_task_types::TodoItem {
+        crate::alphacode_task_types::TodoItem {
+            id: id.to_string(),
+            content: content.to_string(),
+            status: status.to_string(),
+            priority: "medium".to_string(),
+            blocked_by: blocked_by.iter().map(|id| id.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn working_state_pin_retains_goal_todos_blockers_files_and_next_step() {
+        let todos = vec![
+            todo("t-1", "ship the parser", "completed", &[]),
+            todo("t-2", "wire the parser into the CLI", "in_progress", &[]),
+            todo("t-3", "document the flag", "pending", &[]),
+            todo("t-4", "publish release notes", "pending", &["t-2"]),
+            todo("t-5", "waiting on fixture", "blocked", &[]),
+        ];
+        let files = vec![
+            "src/parser.rs (changed)".to_string(),
+            "src/cli.rs (read)".to_string(),
+        ];
+        let pin = super::render_working_state_pin_from(
+            Some("ship parser v2"),
+            &["parser tests pass".to_string()],
+            &todos,
+            &files,
+        )
+        .expect("working state renders a pin");
+        for expected in [
+            super::WORKING_STATE_PIN_MARKER,
+            "Goal: ship parser v2",
+            "parser tests pass",
+            "t-2 [in_progress] wire the parser into the CLI",
+            "t-3 [pending] document the flag",
+            "t-4 [blocked] publish release notes — blocked by: t-2; reopen when those todos complete",
+            "t-5 [blocked] waiting on fixture — reopen when the recorded blocker clears",
+            "src/parser.rs (changed)",
+            "Next step: t-2 wire the parser into the CLI",
+        ] {
+            assert!(pin.contains(expected), "pin missing {expected:?}:\n{pin}");
+        }
+        assert!(
+            !pin.contains("t-1"),
+            "completed todos are not working state:\n{pin}"
+        );
+        assert!(pin.chars().count() <= super::HUNT_PIN_MAX_CHARS + 128);
+    }
+
+    #[test]
+    fn working_state_pin_is_none_without_goal_or_open_todos() {
+        assert!(super::render_working_state_pin_from(None, &[], &[], &[]).is_none());
+        let done = vec![todo("t-1", "finished", "completed", &[])];
+        assert!(
+            super::render_working_state_pin_from(
+                None,
+                &[],
+                &done,
+                &["src/a.rs (changed)".to_string()],
+            )
+            .is_none(),
+            "a bare file list is not working state"
+        );
+    }
+
+    #[test]
+    fn key_files_are_most_recent_first_and_edits_outrank_reads() {
+        let calls = [
+            ("read", serde_json::json!({"file_path": "src/a.rs"})),
+            ("edit", serde_json::json!({"file_path": "src/b.rs"})),
+            ("read", serde_json::json!({"file_path": "src/b.rs"})),
+            ("bash", serde_json::json!({"command": "ls"})),
+            ("write", serde_json::json!({"file_path": "src/a.rs"})),
+        ];
+        let files =
+            super::key_files_from_tool_calls(calls.iter().map(|(name, input)| (*name, input)));
+        assert_eq!(
+            files,
+            vec![
+                "src/a.rs (changed)".to_string(),
+                "src/b.rs (changed)".to_string(),
+            ]
+        );
     }
 }

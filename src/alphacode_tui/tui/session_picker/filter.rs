@@ -24,19 +24,23 @@ impl SessionPicker {
         refs
     }
 
-    fn search_matched_session_refs(&mut self, query: &str) -> Vec<SessionRef> {
-        let normalized = Self::normalized_search_query(query);
+    fn search_matched_session_refs(&mut self) {
+        let normalized = Self::normalized_search_query(&self.search_query);
         if normalized.is_empty() {
             self.cached_search_query.clear();
-            self.cached_search_refs.clear();
-            return self.all_session_refs();
+            self.cached_search_refs = self.all_session_refs();
+            return;
+        }
+        if normalized == self.cached_search_query {
+            // Filter-mode changes reuse the same query result. Re-running the
+            // text matcher over every already-matched session adds no value.
+            return;
         }
 
         let can_narrow_cached = !self.cached_search_query.is_empty()
             && normalized.starts_with(&self.cached_search_query);
-        // When narrowing, reuse the previous match set in place via mem::take
-        // instead of cloning it into `candidates` and then cloning the new
-        // matches back into the cache (two full-list clones per keystroke).
+        // When narrowing, reuse the previous match set in place via mem::take;
+        // the newly filtered vector is transferred directly back into the cache.
         let candidates = if can_narrow_cached {
             std::mem::take(&mut self.cached_search_refs)
         } else {
@@ -53,8 +57,7 @@ impl SessionPicker {
             .collect::<Vec<_>>();
 
         self.cached_search_query = normalized;
-        self.cached_search_refs = matches.clone();
-        matches
+        self.cached_search_refs = matches;
     }
 
     fn filtered_session_refs(
@@ -62,57 +65,48 @@ impl SessionPicker {
         search_matches: &[SessionRef],
         show_test: bool,
         filter_mode: SessionFilterMode,
-    ) -> Vec<SessionRef> {
+    ) -> (Vec<SessionRef>, usize) {
+        let mut hidden_test_count = 0;
         let mut filtered = search_matches
             .iter()
             .copied()
-            .filter(|session_ref| {
-                self.session_by_ref(*session_ref).is_some_and(|session| {
-                    (show_test || !session.is_debug)
-                        && self.session_matches_filter_mode(session, filter_mode)
-                })
+            .filter_map(|session_ref| {
+                let session = self.session_by_ref(session_ref)?;
+                if !self.session_matches_filter_mode(session, filter_mode) {
+                    return None;
+                }
+                if !show_test && session.is_debug {
+                    hidden_test_count += 1;
+                    return None;
+                }
+                Some(session_ref)
             })
             .collect::<Vec<_>>();
 
-        filtered.sort_by(|a, b| {
-            let a = self
-                .session_by_ref(*a)
-                .map(|session| session.last_message_time)
-                .unwrap_or_default();
-            let b = self
-                .session_by_ref(*b)
-                .map(|session| session.last_message_time)
-                .unwrap_or_default();
-            b.cmp(&a)
-        });
         if filter_mode == SessionFilterMode::Active {
             // Triage order for the active sessions manager: sessions that are
             // ready for input (done streaming) float above ones still working,
-            // each group keeping the recency order from the sort above.
-            filtered.sort_by_key(|session_ref| {
+            // each group ordered by recency. One composite stable sort avoids
+            // sorting the full reference list twice.
+            filtered.sort_by_cached_key(|session_ref| {
                 self.session_by_ref(*session_ref)
-                    .map(|session| self.session_is_streaming(session))
-                    .unwrap_or(false)
+                    .map_or((false, None), |session| {
+                        (
+                            self.session_is_streaming(session),
+                            Some(std::cmp::Reverse(session.last_message_time)),
+                        )
+                    })
+            });
+        } else {
+            filtered.sort_by_cached_key(|session_ref| {
+                std::cmp::Reverse(
+                    self.session_by_ref(*session_ref)
+                        .map(|session| session.last_message_time)
+                        .unwrap_or_default(),
+                )
             });
         }
-        filtered
-    }
-
-    fn hidden_test_count_for_refs(
-        &self,
-        refs: &[SessionRef],
-        show_test: bool,
-        filter_mode: SessionFilterMode,
-    ) -> usize {
-        if show_test {
-            return 0;
-        }
-        refs.iter()
-            .filter_map(|session_ref| self.session_by_ref(*session_ref))
-            .filter(|session| {
-                session.is_debug && self.session_matches_filter_mode(session, filter_mode)
-            })
-            .count()
+        (filtered, hidden_test_count)
     }
 
     fn visible_session_ids(&self) -> std::collections::HashSet<String> {
@@ -183,12 +177,13 @@ impl SessionPicker {
 
     /// Rebuild the items list based on current filters.
     pub(super) fn rebuild_items(&mut self) {
+        let previous_item_index = self.list_state.selected();
         let current_selected_id = self.selected_session().map(|session| session.id.clone());
         let show_test = self.show_test_sessions;
         let filter_mode = self.filter_mode;
-        let search_query = self.search_query.clone();
-        let search_matches = self.search_matched_session_refs(&search_query);
-        let filtered_refs = self.filtered_session_refs(&search_matches, show_test, filter_mode);
+        self.search_matched_session_refs();
+        let (filtered_refs, hidden_test_count) =
+            self.filtered_session_refs(&self.cached_search_refs, show_test, filter_mode);
 
         self.items.clear();
         self.visible_sessions.clear();
@@ -199,8 +194,7 @@ impl SessionPicker {
                 self.push_visible_session(session_ref);
             }
 
-            self.hidden_test_count =
-                self.hidden_test_count_for_refs(&search_matches, show_test, filter_mode);
+            self.hidden_test_count = hidden_test_count;
 
             let visible_ids = self.visible_session_ids();
             self.selected_session_ids
@@ -209,7 +203,7 @@ impl SessionPicker {
             let selected = current_selected_id
                 .as_deref()
                 .and_then(|id| self.find_item_index_for_session_id(id))
-                .or_else(|| self.item_to_session.iter().position(|x| x.is_some()));
+                .or_else(|| self.nearest_session_item_index(previous_item_index));
             self.list_state.select(selected);
             self.scroll_offset = 0;
             self.auto_scroll_preview = true;
@@ -228,18 +222,9 @@ impl SessionPicker {
             }
         }
 
-        saved_sessions.sort_by(|a, b| {
-            let a = self
-                .session_by_ref(*a)
-                .map(|session| session.last_message_time)
-                .unwrap_or_default();
-            let b = self
-                .session_by_ref(*b)
-                .map(|session| session.last_message_time)
-                .unwrap_or_default();
-            b.cmp(&a)
-        });
-
+        // `filtered_refs` is already ordered newest-first in the default All
+        // mode. Keeping this subset in encounter order avoids sorting the same
+        // recency keys a second time.
         if !saved_sessions.is_empty() {
             self.items.push(PickerItem::SavedHeader {
                 session_count: saved_sessions.len(),
@@ -340,8 +325,7 @@ impl SessionPicker {
             }
         }
 
-        self.hidden_test_count =
-            self.hidden_test_count_for_refs(&search_matches, show_test, filter_mode);
+        self.hidden_test_count = hidden_test_count;
 
         let visible_ids = self.visible_session_ids();
         self.selected_session_ids
@@ -350,10 +334,29 @@ impl SessionPicker {
         let selected = current_selected_id
             .as_deref()
             .and_then(|id| self.find_item_index_for_session_id(id))
-            .or_else(|| self.item_to_session.iter().position(|x| x.is_some()));
+            .or_else(|| self.nearest_session_item_index(previous_item_index));
         self.list_state.select(selected);
         self.scroll_offset = 0;
         self.auto_scroll_preview = true;
+    }
+
+    fn nearest_session_item_index(&self, preferred: Option<usize>) -> Option<usize> {
+        let preferred = preferred.unwrap_or(0).min(self.item_to_session.len());
+        let next = (preferred..self.item_to_session.len())
+            .find(|&idx| self.item_to_session[idx].is_some());
+        let previous = (0..preferred)
+            .rev()
+            .find(|&idx| self.item_to_session[idx].is_some());
+        match (previous, next) {
+            (Some(previous), Some(next))
+                if preferred.abs_diff(previous) < next.abs_diff(preferred) =>
+            {
+                Some(previous)
+            }
+            (_, Some(next)) => Some(next),
+            (Some(previous), None) => Some(previous),
+            (None, None) => self.item_to_session.iter().position(Option::is_some),
+        }
     }
 
     pub(super) fn find_item_index_for_session_id(&self, session_id: &str) -> Option<usize> {

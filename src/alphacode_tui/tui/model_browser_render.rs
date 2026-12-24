@@ -9,7 +9,7 @@
 //! # Layout
 //!
 //! ```text
-//!   keys: Tab sort | 1-9 jump | f facet | Ctrl+O default | Ctrl+N favorite | Esc close
+//!   keys: Tab sort | 1-9 jump | p/t/c facets | Esc reset
 //!   \u{250c}\u{2500} /model \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2510}
 //!   \u{2502} FACETS       \u{2502} MODELS                       \u{2502} DETAIL                            \u{2502}
 //!   \u{2502} \u{25cb} Anthropic  \u{2502} 1. claude-opus-4-6  \u{2190}current\u{2502} Provider   Anthropic              \u{2502}
@@ -24,6 +24,7 @@
 use crossterm::event::KeyCode;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use unicode_width::UnicodeWidthStr;
 
 use super::query_highlight;
 use crate::alphacode_tui_style::palette::{Role, role_color};
@@ -53,77 +54,53 @@ pub enum BrowserKey {
 
 /// Top hotkey hint printed above the browser box.
 pub fn top_hint_line() -> Line<'static> {
-    Line::from(vec![
-        Span::styled(
-            " Enter",
+    top_hint_line_for_width(usize::MAX)
+}
+
+pub fn top_hint_line_for_width(width: usize) -> Line<'static> {
+    let actions = [
+        ("Enter", "select"),
+        ("Esc", "reset"),
+        ("Up/Down", "navigate"),
+        ("Tab", "sort"),
+        ("1-9", "jump"),
+        ("p", "provider"),
+        ("t", "tier"),
+        ("c", "capability"),
+    ];
+    let compact_primary = ("↵", "select");
+    let mut spans = vec![Span::raw(" ")];
+    let mut used = 1usize;
+    for (index, (key, label)) in actions.iter().enumerate() {
+        let mut display_key = *key;
+        let mut needed = key.width() + label.width() + 1 + usize::from(index > 0) * 2;
+        let reset_hint_width = "Esc reset".width() + 2;
+        if index == 0 && used + needed + reset_hint_width > width {
+            display_key = compact_primary.0;
+            needed = display_key.width() + label.width() + 1;
+        }
+        if used + needed > width {
+            break;
+        }
+        if spans.len() > 1 {
+            spans.push(Span::styled(
+                "  ",
+                Style::default().fg(role_color(Role::MutedText)),
+            ));
+        }
+        spans.push(Span::styled(
+            display_key,
             Style::default()
                 .fg(role_color(Role::Accent))
                 .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            " select  ",
+        ));
+        spans.push(Span::styled(
+            format!(" {label}"),
             Style::default().fg(role_color(Role::MutedText)),
-        ),
-        Span::styled(
-            "↑↓",
-            Style::default()
-                .fg(role_color(Role::Accent))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            " navigate  ",
-            Style::default().fg(role_color(Role::MutedText)),
-        ),
-        Span::styled(" ", Style::default().fg(role_color(Role::MutedText))),
-        Span::styled(
-            "Tab",
-            Style::default()
-                .fg(role_color(Role::Accent))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" sort  ", Style::default().fg(role_color(Role::MutedText))),
-        Span::styled(
-            "1-9",
-            Style::default()
-                .fg(role_color(Role::Accent))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" jump  ", Style::default().fg(role_color(Role::MutedText))),
-        Span::styled(
-            "p",
-            Style::default()
-                .fg(role_color(Role::Accent))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            " provider  ",
-            Style::default().fg(role_color(Role::MutedText)),
-        ),
-        Span::styled(
-            "t",
-            Style::default()
-                .fg(role_color(Role::Accent))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" tier  ", Style::default().fg(role_color(Role::MutedText))),
-        Span::styled(
-            "c",
-            Style::default()
-                .fg(role_color(Role::Accent))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            " capability  ",
-            Style::default().fg(role_color(Role::MutedText)),
-        ),
-        Span::styled(
-            "Esc",
-            Style::default()
-                .fg(role_color(Role::Accent))
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" close", Style::default().fg(role_color(Role::MutedText))),
-    ])
+        ));
+        used += needed;
+    }
+    Line::from(spans)
 }
 
 /// Bottom status hint: the live search field, the visible count and the sort
@@ -143,7 +120,7 @@ pub fn bottom_hint_line(state: &ModelBrowserState) -> Line<'static> {
     ));
     if query.is_empty() {
         spans.push(Span::styled(
-            "type to filter",
+            "Type to filter models...",
             Style::default()
                 .fg(role_color(Role::MutedText))
                 .add_modifier(Modifier::ITALIC),
@@ -206,7 +183,7 @@ pub fn render_facets(
     area: Rect,
     buf: &mut Buffer,
 ) {
-    let counts = provider_counts(state);
+    let counts = state.provider_counts();
     let lookup: std::collections::HashMap<_, _> = counts.into_iter().collect();
     let rows = providers
         .iter()
@@ -482,9 +459,12 @@ pub fn render_detail(state: &ModelBrowserState, area: Rect, buf: &mut Buffer) {
             Style::default().fg(role_color(Role::MutedText)),
         )));
     }
-    let para = Paragraph::new(lines).block(Block::default().borders(Borders::NONE).title(
-        Span::styled(" DETAIL ", Style::default().fg(role_color(Role::Accent))),
-    ));
+    let para = Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+        Block::default().borders(Borders::NONE).title(Span::styled(
+            " DETAIL ",
+            Style::default().fg(role_color(Role::Accent)),
+        )),
+    );
     para.render(area, buf);
 }
 
@@ -501,9 +481,21 @@ fn detail_row(label: &str, value: &str, color: Color) -> Line<'static> {
 /// Lines shown in place of the result list when nothing matches.
 fn empty_state_lines(state: &ModelBrowserState) -> Vec<Line<'static>> {
     if state.rows.is_empty() {
+        if let Some(error) = &state.load_error {
+            return vec![
+                Line::from(Span::styled(
+                    error.clone(),
+                    Style::default().fg(role_color(Role::Error)),
+                )),
+                Line::from(Span::styled(
+                    "Try /refresh-model-list, or /login if no provider is connected.",
+                    Style::default().fg(role_color(Role::MutedText)),
+                )),
+            ];
+        }
         let mut lines = vec![Line::from(Span::styled(
             if state.loading.is_some() {
-                "Loading models…"
+                "Loading models..."
             } else {
                 "No models available for this provider yet."
             },
@@ -511,7 +503,12 @@ fn empty_state_lines(state: &ModelBrowserState) -> Vec<Line<'static>> {
         ))];
         if state.loading.is_some() {
             lines.push(Line::from(Span::styled(
-                "The catalog is still being fetched.",
+                "Fetching the latest catalog — this should only take a moment.",
+                Style::default().fg(role_color(Role::MutedText)),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "Try /login to connect a provider, or /refresh-model-list to reload.",
                 Style::default().fg(role_color(Role::MutedText)),
             )));
         }
@@ -526,7 +523,7 @@ fn empty_state_lines(state: &ModelBrowserState) -> Vec<Line<'static>> {
                 Style::default().fg(role_color(Role::MutedText)),
             )),
             Line::from(Span::styled(
-                "Esc resets filters.",
+                "Try clearing a filter, or press Esc to reset everything.",
                 Style::default().fg(role_color(Role::MutedText)),
             )),
         ];
@@ -539,11 +536,11 @@ fn empty_state_lines(state: &ModelBrowserState) -> Vec<Line<'static>> {
         ),
         Line::from(vec![
             Span::styled("Esc", Style::default().fg(role_color(Role::Accent)).bold()),
-            Span::raw(" resets filters"),
+            Span::raw(" clears filters  •  try a shorter search"),
         ]),
         Line::styled(
-            query.to_string(),
-            Style::default().fg(role_color(Role::AiText)),
+            format!("Search: \"{}\"", query),
+            Style::default().fg(role_color(Role::MutedText)),
         ),
     ]
 }
@@ -559,26 +556,10 @@ fn tier_color(tier: ModelTier) -> Color {
 
 /// Compute the visible provider list, sorted by count descending.
 pub fn visible_providers(state: &ModelBrowserState) -> Vec<String> {
-    provider_counts(state)
-        .into_iter()
-        .map(|(p, _)| p.to_owned())
+    state
+        .provider_counts()
+        .map(|(provider, _)| provider.to_owned())
         .collect()
-}
-
-fn provider_counts(state: &ModelBrowserState) -> Vec<(&str, usize)> {
-    // Preserve first-seen order for ties so provider shortcuts remain stable.
-    let mut positions = std::collections::HashMap::new();
-    let mut counts: Vec<(&str, usize)> = Vec::new();
-    for row in &state.rows {
-        let provider = row.provider.as_str();
-        let index = *positions.entry(provider).or_insert_with(|| {
-            counts.push((provider, 0));
-            counts.len() - 1
-        });
-        counts[index].1 += 1;
-    }
-    counts.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
-    counts
 }
 
 /// Render the entire browser into a single area. Caller is responsible for
@@ -592,7 +573,7 @@ pub fn render_browser(state: &ModelBrowserState, area: Rect, buf: &mut Buffer) {
         render_models(state, area, buf);
         return;
     }
-    let providers = provider_counts(state);
+    let providers = state.provider_counts();
     let facets_w = (area.width / 4).clamp(14, 22);
     let detail_w = (area.width / 3).clamp(20, 36);
     let models_w = area.width.saturating_sub(facets_w + detail_w);
@@ -606,7 +587,7 @@ pub fn render_browser(state: &ModelBrowserState, area: Rect, buf: &mut Buffer) {
         ])
         .split(area);
 
-    paint_facets(state, providers.into_iter(), chunks[0], buf);
+    paint_facets(state, providers, chunks[0], buf);
     render_models(state, chunks[1], buf);
     render_detail(state, chunks[2], buf);
 }
@@ -664,6 +645,7 @@ mod tests {
         assert!(text.contains("Tab"));
         assert!(text.contains("1-9"));
         assert!(text.contains("Esc"));
+        assert!(text.contains("reset"));
     }
 
     #[test]

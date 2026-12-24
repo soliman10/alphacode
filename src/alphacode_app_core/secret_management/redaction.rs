@@ -5,12 +5,13 @@
 
 use super::detection::{
     ASSIGNMENT_KEY_TYPES, ASSIGNMENT_REDACTION_REGEXES, DIRECT_PATTERN_REGEXES,
-    DIRECT_PATTERN_SPECS,
+    DIRECT_PATTERN_SPECS, GENERIC_ASSIGNMENT_REGEXES, GENERIC_ASSIGNMENT_SPECS,
 };
 use crate::secret_management::SecretType;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 /// Scope of redaction - determines what gets redacted where
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -93,6 +94,41 @@ struct RedactionPattern {
     scopes: Vec<RedactionScope>,
 }
 
+/// Compiled custom patterns, keyed by pattern text. `None` caches a
+/// pattern that fails to compile so an invalid pattern is not retried
+/// on every call either. Bounded: the map is cleared rather than
+/// grown past the cap (patterns recur per session, so a clear only
+/// costs one recompile each). Note the keys are the patterns
+/// themselves — for escaped literal secrets that means an escaped
+/// copy lives in process memory until eviction, the same residency
+/// the caller's exact-value registry already gives the raw value;
+/// nothing is persisted or logged.
+static CUSTOM_PATTERN_CACHE: OnceLock<Mutex<HashMap<String, Option<Regex>>>> = OnceLock::new();
+
+const MAX_CACHED_CUSTOM_PATTERNS: usize = 1024;
+
+fn compiled_custom_pattern(pattern: &str) -> Option<Regex> {
+    let cache = CUSTOM_PATTERN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    // A poisoned lock still guards a usable map; recover it instead
+    // of recompiling (or worse, skipping redaction) forever.
+    {
+        let cache = cache.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(compiled) = cache.get(pattern) {
+            return compiled.clone();
+        }
+    }
+    // Compile outside the lock; a racing thread may insert the same
+    // pattern first, which the insert below harmlessly overwrites
+    // with an equivalent regex.
+    let compiled = Regex::new(pattern).ok();
+    let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
+    if cache.len() >= MAX_CACHED_CUSTOM_PATTERNS {
+        cache.clear();
+    }
+    cache.insert(pattern.to_string(), compiled.clone());
+    compiled
+}
+
 impl RedactionEngine {
     pub fn new(scope: RedactionScope) -> Self {
         let mut engine = Self {
@@ -168,6 +204,23 @@ impl RedactionEngine {
                 secret_type: *secret_type,
                 pattern: pattern.clone(),
                 replacement: format!("${{1}}[REDACTED_{}]", key),
+                confidence: 0.8,
+                scopes: all_scopes.clone(),
+            });
+        }
+
+        // Generic shapes the per-key table cannot express: JSON pairs,
+        // `export KEY=…`, colon/YAML/header forms, bearer and cookie
+        // headers, under arbitrary secret-bearing key names. Same
+        // group-1-prefix replacement contract as above.
+        for (spec, pattern) in GENERIC_ASSIGNMENT_SPECS
+            .iter()
+            .zip(GENERIC_ASSIGNMENT_REGEXES.iter())
+        {
+            self.assignment_patterns.push(RedactionPattern {
+                secret_type: spec.secret_type,
+                pattern: pattern.clone(),
+                replacement: spec.replacement.to_string(),
                 confidence: 0.8,
                 scopes: all_scopes.clone(),
             });
@@ -292,9 +345,12 @@ impl RedactionEngine {
             }
         }
 
-        // Apply custom patterns
+        // Apply custom patterns. These are true regexes at this API
+        // (callers that hold literal secret values escape them first),
+        // so semantics stay regex; only compilation is cached, since
+        // the same patterns recur on every export flush.
         for custom_pattern in &context.custom_patterns {
-            if let Ok(re) = Regex::new(custom_pattern) {
+            if let Some(re) = compiled_custom_pattern(custom_pattern) {
                 let matches: Vec<(usize, usize)> = re
                     .find_iter(&redacted)
                     .map(|m| (m.start(), m.end()))
@@ -600,6 +656,65 @@ mod tests {
     }
 
     #[test]
+    fn custom_patterns_are_cached_with_identical_semantics() {
+        let engine = RedactionEngine::new(RedactionScope::Full);
+        // A true regex custom pattern, unique to this test so the
+        // shared cache entry is attributable to it.
+        let pattern = r"tok-[0-9]{4}-cachetest".to_string();
+        let context = RedactionContext {
+            custom_patterns: vec![pattern.clone()],
+            ..Default::default()
+        };
+        let text = "a tok-1234-cachetest b tok-99-cachetest c";
+        let first = engine.redact(text, context.clone());
+        assert_eq!(first.redacted, "a [REDACTED_CUSTOM] b tok-99-cachetest c");
+        assert_eq!(first.count, 1);
+        assert_eq!(first.provenance[0].pattern, pattern.as_str());
+        // Second call goes through the cache and must agree exactly.
+        let second = engine.redact(text, context);
+        assert_eq!(second.redacted, first.redacted);
+        assert_eq!(second.count, first.count);
+        let cache = CUSTOM_PATTERN_CACHE
+            .get()
+            .expect("cache initialized by redact")
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert!(
+            matches!(cache.get(&pattern), Some(Some(_))),
+            "compiled pattern cached"
+        );
+        drop(cache);
+
+        // An escaped literal (how exact secret values arrive) matches
+        // literally, metacharacters included, on both calls.
+        let literal = regex::escape("p@ss.w0rd+cachetest");
+        let context = RedactionContext {
+            custom_patterns: vec![literal],
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let result = engine.redact(
+                "x p@ss.w0rd+cachetest y p@ssXw0rd+cachetest",
+                context.clone(),
+            );
+            assert_eq!(result.redacted, "x [REDACTED_CUSTOM] y p@ssXw0rd+cachetest");
+            assert_eq!(result.count, 1);
+        }
+
+        // An invalid pattern is ignored (and its failure cached), not
+        // an error and not a redaction.
+        let context = RedactionContext {
+            custom_patterns: vec!["([invalid-cachetest".to_string()],
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let result = engine.redact("plain text", context.clone());
+            assert!(!result.has_redactions);
+            assert_eq!(result.redacted, "plain text");
+        }
+    }
+
+    #[test]
     fn test_no_secrets() {
         let engine = RedactionEngine::new(RedactionScope::Full);
         let text = "This is just normal text with no secrets at all.";
@@ -607,5 +722,79 @@ mod tests {
 
         assert!(!result.has_redactions);
         assert_eq!(result.redacted, text);
+    }
+
+    #[test]
+    fn generic_assignment_shapes_are_redacted() {
+        let engine = RedactionEngine::new(RedactionScope::Full);
+        let cases = [
+            (
+                r#"{"api_key": "abc123secret", "name": "demo"}"#,
+                "abc123secret",
+            ),
+            ("{'client_secret': 'shhh-value-9'}", "shhh-value-9"),
+            ("export MY_CUSTOM_TOKEN=tok-value-123", "tok-value-123"),
+            ("MY_PASSWORD=hunter2", "hunter2"),
+            ("run with access_token=abc123def456 now", "abc123def456"),
+            ("api_key: abc123def456", "abc123def456"),
+            ("x-api-key: abc123def456", "abc123def456"),
+            ("Authorization: Bearer abc123def456", "abc123def456"),
+            ("Authorization: Basic dXNlcjpwYXNz123", "dXNlcjpwYXNz123"),
+            (
+                "curl -H \"Cookie: session=abc123; theme=dark\" https://example.test",
+                "abc123",
+            ),
+            ("Set-Cookie: sid=abc123; HttpOnly", "abc123"),
+            (
+                "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBg==\n-----END PRIVATE KEY-----",
+                "MIIEvgIBADANBg",
+            ),
+            (
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIEvgIBADANBg==",
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+            ),
+        ];
+        for (text, secret) in cases {
+            let result = engine.redact(text, RedactionContext::default());
+            assert!(result.has_redactions, "no redaction for {text:?}");
+            assert!(
+                !result.redacted.contains(secret),
+                "secret survived in {text:?} -> {:?}",
+                result.redacted
+            );
+        }
+        // JSON structure survives: key and closing quote kept.
+        let result = engine.redact(
+            r#"{"api_key": "abc123secret", "name": "demo"}"#,
+            RedactionContext::default(),
+        );
+        assert!(
+            result
+                .redacted
+                .contains(r#""api_key": "[REDACTED_GENERIC_SECRET]""#),
+            "got {:?}",
+            result.redacted
+        );
+        assert!(result.redacted.contains(r#""name": "demo""#));
+    }
+
+    #[test]
+    fn generic_patterns_leave_benign_text_alone() {
+        let engine = RedactionEngine::new(RedactionScope::Full);
+        for text in [
+            "the token count = 42 items in total",
+            "token_count=12345678",
+            "author = Jane Doe",
+            "Password: required for login",
+            "Bearer authentication is supported",
+            "Cookie: chocolate chip, serves 12",
+            "the secretary = busy today",
+            "monkey = banana123456",
+            r#"{"token_count": 12345678, "author": "Jane"}"#,
+            "auth = enabled for all users",
+        ] {
+            let result = engine.redact(text, RedactionContext::default());
+            assert_eq!(result.redacted, text, "benign text was redacted");
+        }
     }
 }
