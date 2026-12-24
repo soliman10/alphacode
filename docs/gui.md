@@ -4,6 +4,8 @@ Run `alphacode --gui` or `alphacode gui` to open the React desktop workbench. Wi
 
 On Ubuntu and other Linux desktops, both commands open the same workbench in your default browser. No GTK or WebKit development packages are required. Install a browser and `xdg-utils` (`sudo apt install xdg-utils` on Ubuntu), then run `alphacode gui` from your project directory. Keep the launching terminal open; press Ctrl+C there to stop the local server. Closing the browser tab leaves the server running so you can reopen the printed local URL. Linux currently uses a browser window rather than an embedded native webview. Headless machines can use the printed URL from a browser on the same machine; the bridge listens on loopback only.
 
+On macOS, `scripts/macos/build-app.sh` packages the desktop as `AlphaCode.app` so it opens from Finder, Launchpad or the Dock; see [AlphaCode.app for macOS](macos-app.md).
+
 The desktop opens in the directory you launched it from. If that directory is your home folder, the executable's installation directory, or unavailable, AlphaCode checks your saved workspace. Use **Open Folder** to switch workspaces.
 
 ## Chat and models
